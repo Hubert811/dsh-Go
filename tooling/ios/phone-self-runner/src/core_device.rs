@@ -800,29 +800,41 @@ impl Session {
             Input::Tap { x, y, duration_ms, .. } => {
                 let client = UniversalHidServiceClient::connect_rsd(&mut self.tunnel.adapter, &mut self.tunnel.handshake).await.map_err(|_| SERVICE)?;
                 self.confirm_frame(&frame, input.frame_id().unwrap()).await?;
+                // Human-like touch: a jittered aim point inside the target, a
+                // short random reaction pause and a jittered press duration.
+                let aim_x = (*x + human_range(-0.006, 0.006)).clamp(0.001, 0.999);
+                let aim_y = (*y + human_range(-0.006, 0.006)).clamp(0.001, 0.999);
+                let press_ms = *duration_ms + human_range(15.0, 70.0) as u64;
                 self.touch = Some(TouchLease { client,
-                    x: normalized(*x), y: normalized(*y) });
+                    x: normalized(aim_x), y: normalized(aim_y) });
                 let touch = self.touch.as_mut().unwrap();
                 acted.store(true, Ordering::Release);
+                tokio::time::sleep(Duration::from_millis(human_range(90.0, 320.0) as u64)).await;
                 touch.client.send_touchscreen(TOUCHSCREEN_STATE_CONTACT, touch.x, touch.y, None).await.map_err(|_| SERVICE)?;
-                tokio::time::sleep(Duration::from_millis(*duration_ms)).await;
+                tokio::time::sleep(Duration::from_millis(press_ms)).await;
                 self.release_touch().await?;
             }
             Input::Swipe { from_x, from_y, to_x, to_y, duration_ms, .. } => {
                 let client = UniversalHidServiceClient::connect_rsd(&mut self.tunnel.adapter, &mut self.tunnel.handshake).await.map_err(|_| SERVICE)?;
                 self.confirm_frame(&frame, input.frame_id().unwrap()).await?;
+                // Human-like swipe: jittered start point, a slightly warped path
+                // and uneven step timing so the gesture does not look machine-made.
+                let start_x = (*from_x + human_range(-0.004, 0.004)).clamp(0.001, 0.999);
+                let start_y = (*from_y + human_range(-0.004, 0.004)).clamp(0.001, 0.999);
                 self.touch = Some(TouchLease { client,
-                    x: normalized(*from_x), y: normalized(*from_y) });
+                    x: normalized(start_x), y: normalized(start_y) });
                 let steps = ((*duration_ms / 16).max(2)).min(125);
-                let delay = Duration::from_millis(*duration_ms / steps);
+                let base_delay = *duration_ms as f64 / steps as f64;
                 let touch = self.touch.as_mut().unwrap();
                 acted.store(true, Ordering::Release);
+                tokio::time::sleep(Duration::from_millis(human_range(80.0, 280.0) as u64)).await;
                 touch.client.send_touchscreen(TOUCHSCREEN_STATE_CONTACT, touch.x, touch.y, None).await.map_err(|_| SERVICE)?;
                 for step in 1..=steps {
-                    tokio::time::sleep(delay).await;
+                    tokio::time::sleep(Duration::from_millis(((base_delay * human_range(0.65, 1.35)).round() as u64).max(1))).await;
                     let t = step as f64 / steps as f64;
-                    touch.x = normalized(*from_x + (*to_x - *from_x) * t);
-                    touch.y = normalized(*from_y + (*to_y - *from_y) * t);
+                    let wobble = if step == steps { 0.0 } else { human_range(-0.003, 0.003) };
+                    touch.x = normalized((*from_x + (*to_x - *from_x) * t + wobble).clamp(0.001, 0.999));
+                    touch.y = normalized((*from_y + (*to_y - *from_y) * t + wobble * 0.6).clamp(0.001, 0.999));
                     touch.client.send_touchscreen(TOUCHSCREEN_STATE_CONTACT, touch.x, touch.y, None).await.map_err(|_| SERVICE)?;
                 }
                 self.release_touch().await?;
@@ -850,6 +862,7 @@ impl Session {
                 for byte in text.bytes() {
                     let (usage, shift) = ascii_key(byte).ok_or(PROTOCOL)?;
                     self.keystroke(usage, shift, false, acted).await?;
+                    tokio::time::sleep(Duration::from_millis(human_range(8.0, 36.0) as u64)).await;
                 }
                 self.remove_keyboard().await?;
             }
@@ -893,7 +906,17 @@ impl Session {
     }
     async fn apps(&mut self) -> Result<Payload, Failure> {
         let mut client = AppServiceClient::connect_rsd(&mut self.tunnel.adapter, &mut self.tunnel.handshake).await.map_err(|_| SERVICE)?;
-        let apps = client.list_apps(false, true, false, false, true).await.map_err(|_| SERVICE)?;
+        // iOS 26+ DDIs never answer the non-streaming listapps request and the
+        // stuck call wedges dtappserviced; prefer the streamed listing there.
+        let name = AppServiceClient::rsd_service_name();
+        let streamable = self.tunnel.handshake.services.get(name.as_ref())
+            .and_then(|service| service.features.as_ref())
+            .is_some_and(|features| features.iter().any(|feature| feature == "com.apple.coredevice.feature.streamapplist"));
+        let apps = if streamable {
+            client.list_apps_streamed(false, true, false, false, true).await.map_err(|_| SERVICE)?
+        } else {
+            client.list_apps(false, true, false, false, true).await.map_err(|_| SERVICE)?
+        };
         let bytes = application_catalog(apps.into_iter().map(|app| (app.name, app.bundle_identifier)))?;
         Ok(Payload::read("apps", "application/json", bytes))
     }
@@ -961,6 +984,29 @@ fn require_touch_orientation(input: &Input, orientation: u8) -> Result<(), Failu
         Err(TOUCH_ORIENTATION)
     } else { Ok(()) }
 }
+static HUMAN_STATE: AtomicU64 = AtomicU64::new(0);
+
+/// Small xorshift RNG for interaction jitter; no extra dependency.
+fn human_rand() -> u64 {
+    let mut state = HUMAN_STATE.load(Ordering::Relaxed);
+    if state == 0 {
+        state = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+            .map(|d| (d.as_nanos() as u64) ^ ((d.as_nanos() >> 32) as u64))
+            .unwrap_or(0x9e37_79b9_7f4a_7c15) | 1;
+    }
+    state ^= state << 13;
+    state ^= state >> 7;
+    state ^= state << 17;
+    HUMAN_STATE.store(state, Ordering::Relaxed);
+    state
+}
+
+/// Uniform random number in [lo, hi).
+fn human_range(lo: f64, hi: f64) -> f64 {
+    let unit = (human_rand() >> 11) as f64 / (1u64 << 53) as f64;
+    lo + (hi - lo) * unit
+}
+
 fn normalized(value: f64) -> u16 { (value * 65535.0).round() as u16 }
 fn named_key(key: &NamedKey) -> Option<u16> {
     Some(match key { NamedKey::Home => return None, NamedKey::Enter => 0x28,

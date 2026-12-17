@@ -2446,3 +2446,43 @@ diff --git a/idevice/src/tss.rs b/idevice/src/tss.rs
 
          debug!("Apple responded with {res}");
          let trimmed = res.trim_start_matches("STATUS=0&");
+diff --git a/idevice/src/services/core_device/app_service.rs b/idevice/src/services/core_device/app_service.rs
+index 8b0f197..59225dc 100644
+--- a/idevice/src/services/core_device/app_service.rs
++++ b/idevice/src/services/core_device/app_service.rs
+@@ -219,6 +219,35 @@ impl<R: ReadWrite> AppServiceClient<R> {
+             })
+     }
+ 
++    /// Collects the streamed application list.
++    ///
++    /// iOS 26+ DDIs never answer the non-streaming listapps request and the stuck
++    /// call wedges dtappserviced, so `list_apps` hangs there; the streaming
++    /// feature is the one that works.
++    pub async fn list_apps_streamed(
++        &mut self,
++        app_clips: bool,
++        removable_apps: bool,
++        hidden_apps: bool,
++        internal_apps: bool,
++        default_apps: bool,
++    ) -> Result<Vec<AppListEntry>, IdeviceError> {
++        use futures::StreamExt;
++        let stream = self.stream_apps(
++            app_clips,
++            removable_apps,
++            hidden_apps,
++            internal_apps,
++            default_apps,
++        );
++        let mut stream = std::pin::pin!(stream);
++        let mut apps = Vec::new();
++        while let Some(item) = stream.next().await {
++            apps.push(item?);
++        }
++        Ok(apps)
++    }
++
+     /// Launches an application by a bundle ID.
+     ///
+     /// # Notes
