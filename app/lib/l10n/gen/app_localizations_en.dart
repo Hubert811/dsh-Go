@@ -16330,7 +16330,7 @@ class L10nEn extends L10n {
 
   @override
   String get iosPhoneLinkIntro =>
-      'Reads the screen, taps, and types via this iPhone\'s developer services—no computer needed. Turn on Developer Mode and connect LocalDevVPN first.\n\nApprove each task once for up to 30 minutes; pause anytime.';
+      'Reads the screen, taps, and types via this iPhone\'s developer services—no computer needed. Turn on Developer Mode and connect LocalDevVPN first.\n\nApprove each task once with no time limit; pause anytime.';
 
   @override
   String get iosPhoneLinkUnavailable => 'Needs iOS 17 or later.';
@@ -20740,7 +20740,7 @@ class L10nEn extends L10n {
       'Starts on demand after approval and stops when done, clearing the system “Automation Running” banner.';
 
   @override
-  String get phoneIosSetupHint => 'Keep LocalDevVPN connected. On first use, allow control for 30 minutes.';
+  String get phoneIosSetupHint => 'Keep LocalDevVPN connected. On first use, allow control with no time limit.';
 
   @override
   String get phoneIosReturnHint =>

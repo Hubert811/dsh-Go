@@ -15572,8 +15572,7 @@ class L10nZh extends L10n {
   String get iosPhoneLinkTitle => '本机连接';
 
   @override
-  String get iosPhoneLinkIntro =>
-      '通过本机开发者服务读屏、点按与输入，无需一直连电脑。请先开启开发者模式，并接通 LocalDevVPN。\n\n每个任务首次授权一次，单次最长 30 分钟，可随时暂停。';
+  String get iosPhoneLinkIntro => '通过本机开发者服务读屏、点按与输入，无需一直连电脑。请先开启开发者模式，并接通 LocalDevVPN。\n\n每个任务首次授权一次，不限时，可随时暂停。';
 
   @override
   String get iosPhoneLinkUnavailable => '需要 iOS 17 或更高版本。';
@@ -19795,7 +19794,7 @@ class L10nZh extends L10n {
   String get phoneIosServiceHint => '授权后按需启动；任务结束自动停服，系统的「Automation Running」提示随之消失。';
 
   @override
-  String get phoneIosSetupHint => '保持 LocalDevVPN 已连接，首次使用时允许 30 分钟操控。';
+  String get phoneIosSetupHint => '保持 LocalDevVPN 已连接，首次使用时允许操控（不限时）。';
 
   @override
   String get phoneIosReturnHint => '任务完成后回到当前对话，并停止手机操控服务。';
