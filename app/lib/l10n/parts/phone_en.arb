@@ -719,7 +719,7 @@
   "phoneSkillReplaySendUncertain": "Route delivery unconfirmed; not auto-replayed. Check the original chat.",
   "phoneIosServiceTitle": "iOS automation service",
   "phoneIosServiceHint": "Starts on demand after approval and stops when done, clearing the system “Automation Running” banner.",
-  "phoneIosSetupHint": "Keep LocalDevVPN connected. On first use, allow control for 30 minutes.",
+  "phoneIosSetupHint": "Keep LocalDevVPN connected. On first use, allow control with no time limit.",
   "phoneIosReturnHint": "Return to this conversation when the task finishes, then stop the phone-control service.",
   "phoneIosNeedsSetup": "Runner not ready. Verify the local engine and developer setup."
 }

@@ -11,7 +11,7 @@ import XCTest
 @MainActor
 final class IOSPhoneTaskConsentTests: XCTestCase {
   private static let grantTitle = "允许 AI 操控这台手机？"
-  private static let grantButton = "允许 30 分钟"
+  private static let grantButton = "允许（不限时）"
   private static let denyButton = "拒绝"
   private static let clipboardTitle = "准备本次非 ASCII 粘贴？"
   private static let clipboardButton = "准备剪贴板"
@@ -82,7 +82,7 @@ final class IOSPhoneTaskConsentTests: XCTestCase {
     // released controller's ObjectIdentifier during the same test.
     var sheets: [Runner.IOSPhoneApproval] = []
 
-    init(host: UIViewController) {
+    init(host: UIViewController, autoApprove: Bool = false) {
       let state = State(host: host)
       self.state = state
       let actions = Runner.IOSPhoneActions(presenter: {
@@ -90,7 +90,8 @@ final class IOSPhoneTaskConsentTests: XCTestCase {
         return state.host
       })
       self.actions = actions
-      consent = Runner.IOSPhoneTaskConsent(actions: actions, now: { state.clock }, isForeground: { state.foreground })
+      consent = Runner.IOSPhoneTaskConsent(actions: actions, now: { state.clock },
+        isForeground: { state.foreground }, autoApprove: autoApprove)
     }
 
     func retireAndCancel() {
@@ -384,7 +385,7 @@ final class IOSPhoneTaskConsentTests: XCTestCase {
       try self.answer(grant, title: Self.grantButton)
       try await self.completed(operation, expected: true)
       XCTAssertTrue(fixture.consent.isGranted)
-      XCTAssertEqual(fixture.consent.remainingSeconds, 1800)
+      XCTAssertTrue(fixture.consent.remainingSeconds.isInfinite)
       XCTAssertEqual(fixture.state.presentationAttempts, 1)
       XCTAssertEqual(fixture.sheets.count, 1)
     }
@@ -400,7 +401,7 @@ final class IOSPhoneTaskConsentTests: XCTestCase {
       XCTAssertEqual(fixture.state.presentationAttempts, 1)
       XCTAssertEqual(fixture.sheets.count, 1)
       XCTAssertEqual(fixture.state.admittedContinuations, 2)
-      XCTAssertEqual(fixture.consent.remainingSeconds, 1740)
+      XCTAssertTrue(fixture.consent.remainingSeconds.isInfinite)
     }
   }
 
@@ -482,25 +483,28 @@ final class IOSPhoneTaskConsentTests: XCTestCase {
         XCTAssertEqual(fixture.state.admittedContinuations, index + 1)
         try self.answer(grant, title: Self.grantButton)
         try await self.completed(operation, expected: true)
-        XCTAssertEqual(fixture.consent.remainingSeconds, 1800)
+        XCTAssertTrue(fixture.consent.remainingSeconds.isInfinite)
       }
       XCTAssertEqual(fixture.state.admittedContinuations, 3)
       XCTAssertEqual(fixture.state.presentationAttempts, 3)
     }
   }
 
-  func testObservedExpiryStaysRetiredDespiteLaterClockSamples() async throws {
+  func testUnlimitedGrantNeverExpiresAndRetiredGrantStaysRetired() async throws {
     try await withFixture { fixture in
       try await self.establish(fixture)
-      XCTAssertEqual(fixture.consent.remainingSeconds, 1800)
-      fixture.state.clock = 2799.999
+      XCTAssertTrue(fixture.consent.remainingSeconds.isInfinite)
+      // An injected sample far past the former thirty-minute deadline. The
+      // fork removed the deadline: the grant stays valid.
+      fixture.state.clock = 1000 + 30 * 60 * 24 * 365
       XCTAssertTrue(fixture.consent.isGranted)
-      XCTAssertEqual(fixture.consent.remainingSeconds, 0.001, accuracy: 0.000000001)
+      XCTAssertTrue(fixture.consent.remainingSeconds.isInfinite)
 
-      // These are injected samples, not a real 30-minute wait or a device
-      // sleep/resume test. Once expiry is observed, even a later in-range
-      // sample cannot resurrect the retired grant.
-      let invalid: [TimeInterval?] = [2800, 2800.001, 999, nil,
+      fixture.consent.retire()
+      XCTAssertFalse(fixture.consent.isGranted)
+      XCTAssertEqual(fixture.consent.remainingSeconds, 0)
+      // Once retired, even a later sample cannot resurrect the grant.
+      let invalid: [TimeInterval?] = [2800, 999, nil,
         TimeInterval.nan, TimeInterval.infinity, -TimeInterval.infinity, 1000, 2000]
       for sample in invalid {
         fixture.state.clock = sample
@@ -526,18 +530,16 @@ final class IOSPhoneTaskConsentTests: XCTestCase {
     }
   }
 
-  func testExpiredBackgroundTaskCannotContinueWithoutAFreshForegroundGrant() async throws {
+  func testBackgroundOwnedTaskOutlivesTheFormerThirtyMinuteDeadlineWithoutASheet() async throws {
     try await withFixture { fixture in
       try await self.establish(fixture)
       fixture.state.foreground = false
       fixture.state.clock = 2800
       let operation = try self.start(fixture)
-      try await Task.sleep(nanoseconds: 150_000_000)
-      XCTAssertNil(operation.answer)
-      XCTAssertFalse(fixture.consent.isGranted)
+      try await self.completed(operation, expected: true)
+      XCTAssertTrue(fixture.consent.isGranted)
+      XCTAssertEqual(fixture.state.admittedContinuations, 2)
       XCTAssertEqual(fixture.state.presentationAttempts, 1)
-      fixture.state.current = false
-      try await self.completed(operation, expected: false)
     }
   }
 
@@ -588,11 +590,11 @@ final class IOSPhoneTaskConsentTests: XCTestCase {
       let sheet = try await self.nextSheet(fixture, operation: operation, grant: false, clipboard: true)
       XCTAssertNil(operation.answer)
       XCTAssertEqual(fixture.state.admittedContinuations, 1)
-      XCTAssertEqual(fixture.consent.remainingSeconds, 1790)
+      XCTAssertTrue(fixture.consent.remainingSeconds.isInfinite)
       try self.answer(sheet, title: Self.clipboardButton)
       try await self.completed(operation, expected: true)
       XCTAssertEqual(fixture.state.admittedContinuations, 2)
-      XCTAssertEqual(fixture.consent.remainingSeconds, 1790)
+      XCTAssertTrue(fixture.consent.remainingSeconds.isInfinite)
       XCTAssertEqual(fixture.sheets.count, 2)
     }
   }
@@ -623,27 +625,21 @@ final class IOSPhoneTaskConsentTests: XCTestCase {
     }
   }
 
-  func testExpiryMonitorNotifiesOnceWithoutAnotherRequestOrGetter() async throws {
+  func testUnlimitedGrantNeverNotifiesExpiryAcrossClockAdvance() async throws {
     try await withFixture { fixture in
       try await self.establish(fixture)
-      let expired = self.expectation(description: "current grant expired without polling")
-      expired.assertForOverFulfill = true
       var owners: [String] = []
-      fixture.consent.onExpiration = { [weak consent = fixture.consent] run, session in
-        owners.append(run + "/" + session)
-        // The callback may reenter readers: the grant must already be gone.
-        XCTAssertFalse(consent?.isGranted ?? true)
-        XCTAssertEqual(consent?.remainingSeconds, 0)
-        expired.fulfill()
-      }
+      fixture.consent.onExpiration = { run, session in owners.append(run + "/" + session) }
       fixture.state.clock = 2800
-      await self.fulfillment(of: [expired], timeout: 3)
-      XCTAssertEqual(owners, ["synthetic-consent-run/synthetic-consent-session"])
-      fixture.state.clock = 1000
-      XCTAssertFalse(fixture.consent.isGranted)
-      XCTAssertEqual(fixture.consent.checkExpiration(), 0)
+      try await Task.sleep(nanoseconds: 1_250_000_000)
+      XCTAssertTrue(owners.isEmpty)
+      XCTAssertTrue(fixture.consent.isGranted)
+      XCTAssertTrue(fixture.consent.remainingSeconds.isInfinite)
+      fixture.state.clock = 1000 + 24 * 3600
+      XCTAssertTrue(fixture.consent.checkExpiration().isInfinite)
       fixture.consent.retire()
-      XCTAssertEqual(owners.count, 1)
+      XCTAssertEqual(fixture.consent.checkExpiration(), 0)
+      XCTAssertTrue(owners.isEmpty)
       XCTAssertEqual(fixture.state.presentationAttempts, 1)
     }
   }
@@ -662,47 +658,42 @@ final class IOSPhoneTaskConsentTests: XCTestCase {
     }
   }
 
-  func testNewOwnerGrantDoesNotInheritOldExpiryNotification() async throws {
+  func testReplacementOwnerGrantAlsoHasNoExpiry() async throws {
     try await withFixture { fixture in
       try await self.establish(fixture, run: "engine-a", session: "session-a")
       fixture.state.clock = 2000
       try await self.establish(fixture, run: "engine-b", session: "session-b")
       var owners: [String] = []
-      let expired = self.expectation(description: "only replacement grant expires")
-      expired.assertForOverFulfill = true
       fixture.consent.onExpiration = { run, session in
         owners.append(run + "/" + session)
-        expired.fulfill()
       }
-      fixture.state.clock = 2800 // The replaced grant's deadline.
+      fixture.state.clock = 2800 // The replaced grant's former deadline.
       try await Task.sleep(nanoseconds: 1_250_000_000)
       XCTAssertTrue(owners.isEmpty)
-      XCTAssertEqual(fixture.consent.remainingSeconds, 1000)
+      XCTAssertTrue(fixture.consent.remainingSeconds.isInfinite)
       fixture.state.clock = 3800
-      await self.fulfillment(of: [expired], timeout: 3)
-      XCTAssertEqual(owners, ["engine-b/session-b"])
-      XCTAssertFalse(fixture.consent.isGranted)
+      try await Task.sleep(nanoseconds: 1_250_000_000)
+      XCTAssertTrue(owners.isEmpty)
+      XCTAssertTrue(fixture.consent.isGranted)
       XCTAssertEqual(fixture.state.presentationAttempts, 2)
     }
   }
 
-  func testNewExplicitRequestAfterExpiryRequiresOneFreshTaskGrant() async throws {
+  func testNewExplicitRequestAfterRetireRequiresOneFreshTaskGrant() async throws {
     try await withFixture { fixture in
       try await self.establish(fixture)
       var expirations = 0
       fixture.consent.onExpiration = { _, _ in expirations += 1 }
-      fixture.state.clock = 2800
-      // Do not poll a getter first. approve() must retire the old generation
-      // before it captures the replacement operation's generation.
+      fixture.consent.retire()
       let operation = try self.start(fixture)
       let grant = try await self.nextSheet(fixture, operation: operation, grant: true)
-      XCTAssertEqual(expirations, 1)
+      XCTAssertEqual(expirations, 0)
       XCTAssertFalse(fixture.consent.isGranted)
       try self.answer(grant, title: Self.grantButton)
       try await self.completed(operation, expected: true)
-      XCTAssertEqual(fixture.consent.remainingSeconds, 1800)
+      XCTAssertTrue(fixture.consent.remainingSeconds.isInfinite)
       XCTAssertEqual(fixture.state.presentationAttempts, 2)
-      XCTAssertEqual(expirations, 1)
+      XCTAssertEqual(expirations, 0)
     }
   }
 
@@ -712,7 +703,7 @@ final class IOSPhoneTaskConsentTests: XCTestCase {
       var expirations = 0
       fixture.consent.onExpiration = { _, _ in expirations += 1 }
       fixture.state.clock = 1100
-      XCTAssertEqual(fixture.consent.remainingSeconds, 1700)
+      XCTAssertTrue(fixture.consent.remainingSeconds.isInfinite)
       fixture.state.clock = 1050 // Still after grant start, but before last read.
       XCTAssertFalse(fixture.consent.isGranted)
       XCTAssertEqual(expirations, 1)
@@ -722,31 +713,32 @@ final class IOSPhoneTaskConsentTests: XCTestCase {
     }
   }
 
-  func testUnavailableClockNotifiesExpiryWithoutAnotherPoll() async throws {
+  func testUnavailableClockRetiresGrantOnNextRead() async throws {
     try await withFixture { fixture in
       try await self.establish(fixture)
-      let expired = self.expectation(description: "unavailable clock retires current grant")
-      expired.assertForOverFulfill = true
-      fixture.consent.onExpiration = { _, _ in expired.fulfill() }
+      var expirations = 0
+      fixture.consent.onExpiration = { _, _ in expirations += 1 }
       fixture.state.clock = nil
-      await self.fulfillment(of: [expired], timeout: 3)
+      XCTAssertEqual(fixture.consent.remainingSeconds, 0)
+      XCTAssertEqual(expirations, 1)
       fixture.state.clock = 1001
       XCTAssertFalse(fixture.consent.isGranted)
       XCTAssertEqual(fixture.state.admittedContinuations, 1)
     }
   }
 
-  func testExpiryDiscoveredDuringAdmissionCannotShowAReplacementGrantSheet() async throws {
+  func testClockRegressionDiscoveredDuringAdmissionCannotShowAReplacementGrantSheet() async throws {
     try await withFixture { fixture in
       try await self.establish(fixture)
       var expirations = 0
       fixture.consent.onExpiration = { _, _ in expirations += 1 }
       // approve() first reads the still-valid grant clock. Its subsequent
-      // caller-liveness check advances the injected clock, so isGranted must
-      // expire this operation instead of presenting a replacement grant.
+      // caller-liveness check moves the injected clock backwards, so
+      // checkExpiration must retire this grant instead of presenting a
+      // replacement grant sheet.
       fixture.state.onCurrentCheck = { [weak state = fixture.state] in
         state?.onCurrentCheck = nil
-        state?.clock = 2800
+        state?.clock = 900
       }
       let operation = try self.start(fixture)
       try await self.completed(operation, expected: false)
@@ -773,7 +765,7 @@ final class IOSPhoneTaskConsentTests: XCTestCase {
       try await self.completed(denied, expected: false)
       XCTAssertEqual(oldCleanup, 1)
       XCTAssertEqual(replacementCleanup, 0)
-      XCTAssertEqual(fixture.consent.remainingSeconds, 1740)
+      XCTAssertTrue(fixture.consent.remainingSeconds.isInfinite)
 
       let allowed = try self.start(fixture, clipboard: true)
       let allowedSheet = try await self.nextSheet(fixture, operation: allowed, grant: false, clipboard: true)
@@ -781,7 +773,7 @@ final class IOSPhoneTaskConsentTests: XCTestCase {
       try await self.completed(allowed, expected: true)
       XCTAssertEqual(oldCleanup, 1)
       XCTAssertEqual(replacementCleanup, 0)
-      XCTAssertEqual(fixture.consent.remainingSeconds, 1740)
+      XCTAssertTrue(fixture.consent.remainingSeconds.isInfinite)
       XCTAssertEqual(fixture.state.presentationAttempts, 3)
       XCTAssertEqual(fixture.state.admittedContinuations, 2)
     }
@@ -801,7 +793,7 @@ final class IOSPhoneTaskConsentTests: XCTestCase {
       try await self.completed(operation, expected: false)
       XCTAssertEqual(oldCleanup, 1)
       XCTAssertEqual(replacementCleanup, 0)
-      XCTAssertEqual(fixture.consent.remainingSeconds, 1800)
+      XCTAssertTrue(fixture.consent.remainingSeconds.isInfinite)
       XCTAssertEqual(fixture.state.admittedContinuations, 1)
     }
   }
@@ -820,8 +812,37 @@ final class IOSPhoneTaskConsentTests: XCTestCase {
         try self.request(clipboard: true), current: { false })
       XCTAssertFalse(alreadyRetired)
       XCTAssertEqual(cleanup, 0)
-      XCTAssertEqual(fixture.consent.remainingSeconds, 1800)
+      XCTAssertTrue(fixture.consent.remainingSeconds.isInfinite)
       XCTAssertEqual(fixture.state.presentationAttempts, 1)
     }
+  }
+
+  func testUnattendedModeGrantsEveryLiveRequestSilentlyWithoutAnySheet() async throws {
+    let fixture = Fixture(host: try await readyHost(), autoApprove: true)
+    defer { fixture.retireAndCancel() }
+    let first = await fixture.consent.approve(try self.request(), detail: "合成测试",
+      needsTarget: false, current: { true })
+    XCTAssertTrue(first)
+    XCTAssertTrue(fixture.consent.isGranted)
+    XCTAssertTrue(fixture.consent.remainingSeconds.isInfinite)
+    XCTAssertEqual(fixture.state.presentationAttempts, 0)
+    XCTAssertTrue(fixture.sheets.isEmpty)
+
+    // A different engine run/session (restart or another chat) is still silent.
+    fixture.state.clock = 1000 + 30 * 60 * 24 * 365
+    let second = await fixture.consent.approve(
+      try self.request(run: "another-engine", session: "another-session"),
+      detail: "合成测试", needsTarget: false, current: { true })
+    XCTAssertTrue(second)
+    XCTAssertEqual(fixture.state.presentationAttempts, 0)
+    XCTAssertTrue(fixture.sheets.isEmpty)
+
+    fixture.consent.retire()
+    XCTAssertFalse(fixture.consent.isGranted)
+    let third = await fixture.consent.approve(try self.request(run: "restarted-engine"),
+      detail: "合成测试", needsTarget: false, current: { true })
+    XCTAssertTrue(third)
+    XCTAssertEqual(fixture.state.presentationAttempts, 0)
+    XCTAssertTrue(fixture.sheets.isEmpty)
   }
 }

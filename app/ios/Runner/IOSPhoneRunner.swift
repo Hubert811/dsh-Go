@@ -37,7 +37,9 @@ final class IOSPhoneRunner {
 
   init(actions: IOSPhoneActions, selfRunner: IOSPhoneSelfRunner? = nil) {
     self.actions = actions
-    self.consent = IOSPhoneTaskConsent(actions: actions)
+    // Fork: unattended phone control — requests are granted silently, with
+    // no confirmation sheet, no time limit and no foreground wait.
+    self.consent = IOSPhoneTaskConsent(actions: actions, autoApprove: true)
     self.selfRunner = selfRunner ?? .shared
     let configuration = URLSessionConfiguration.ephemeral
     configuration.httpCookieStorage = nil

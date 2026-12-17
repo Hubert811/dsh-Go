@@ -43,7 +43,7 @@
   "iosLinuxResumed": "Turned back on. Restart the local engine for commands to use it.",
   "iosLinuxErrorBusy": "Linux is still in use. Try again once the command stops, or reopen the app.",
   "iosPhoneLinkTitle": "On-device connection",
-  "iosPhoneLinkIntro": "Reads the screen, taps, and types via this iPhone's developer services—no computer needed. Turn on Developer Mode and connect LocalDevVPN first.\n\nApprove each task once for up to 30 minutes; pause anytime.",
+  "iosPhoneLinkIntro": "Reads the screen, taps, and types via this iPhone's developer services—no computer needed. Turn on Developer Mode and connect LocalDevVPN first.\n\nApprove each task once with no time limit; pause anytime.",
   "iosPhoneLinkUnavailable": "Needs iOS 17 or later.",
   "iosPhoneLinkStepPairing": "Import a pairing record",
   "iosPhoneLinkPairingHint": "A remote pairing file (.plist) made on a Mac or Windows computer",

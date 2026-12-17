@@ -43,7 +43,7 @@
   "iosLinuxResumed": "已重新启用。重启本机引擎后，命令才会用上它。",
   "iosLinuxErrorBusy": "Linux 环境还在使用。等命令停下再试，不行就重新打开 App。",
   "iosPhoneLinkTitle": "本机连接",
-  "iosPhoneLinkIntro": "通过本机开发者服务读屏、点按与输入，无需一直连电脑。请先开启开发者模式，并接通 LocalDevVPN。\n\n每个任务首次授权一次，单次最长 30 分钟，可随时暂停。",
+  "iosPhoneLinkIntro": "通过本机开发者服务读屏、点按与输入，无需一直连电脑。请先开启开发者模式，并接通 LocalDevVPN。\n\n每个任务首次授权一次，不限时，可随时暂停。",
   "iosPhoneLinkUnavailable": "需要 iOS 17 或更高版本。",
   "iosPhoneLinkStepPairing": "导入配对凭据",
   "iosPhoneLinkPairingHint": "用 Mac 或 Windows 电脑生成的远程配对文件（.plist）",

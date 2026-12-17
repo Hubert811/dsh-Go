@@ -28,9 +28,10 @@ struct IOSPhoneTargetWait {
   }
 }
 
-/// One native task grant, bound to this engine/session for at most thirty minutes.
+/// One native task grant, bound to this engine/session; fork: no time limit
+/// (the upstream thirty-minute cap is removed).
 /// Ordinary calls in that task keep working while the target app is foreground.
-/// A new owner, expiry or explicit retirement needs a new foreground grant.
+/// A new owner or explicit retirement needs a new foreground grant.
 @MainActor
 final class IOSPhoneTaskConsent {
   private struct Owner: Equatable {
@@ -40,6 +41,7 @@ final class IOSPhoneTaskConsent {
   private let actions: IOSPhoneActions
   private let now: () -> TimeInterval?
   private let foregroundCheck: () -> Bool
+  private let autoApprove: Bool
   private var grantOwner: Owner?
   private var grantedAt: TimeInterval?
   private var grantedUntil: TimeInterval?
@@ -48,7 +50,7 @@ final class IOSPhoneTaskConsent {
   private var expiryWatcher: Task<Void, Never>?
   private var generation = UUID()
   /// Called synchronously, once, after the exact current grant has been cleared.
-  /// No request/presenter closure is retained for the thirty-minute lifetime.
+  /// No request/presenter closure is retained for the grant's lifetime.
   var onExpiration: ((String, String) -> Void)?
   /// The runner installs an exact-invocation cleanup closure. A clipboard
   /// confirmation snapshots it before awaiting UI; a later invocation cannot
@@ -57,8 +59,8 @@ final class IOSPhoneTaskConsent {
   private(set) var targetWaitFailureMessage = "等待目标界面超时，没有派发动作。"
 
   init(actions: IOSPhoneActions, now: @escaping () -> TimeInterval? = IOSPhoneContinuousTime.now,
-       isForeground: (() -> Bool)? = nil) {
-    self.actions = actions; self.now = now
+       isForeground: (() -> Bool)? = nil, autoApprove: Bool = false) {
+    self.actions = actions; self.now = now; self.autoApprove = autoApprove
     foregroundCheck = isForeground ?? {
       UIApplication.shared.applicationState == .active && UIApplication.shared.isProtectedDataAvailable
     }
@@ -81,7 +83,7 @@ final class IOSPhoneTaskConsent {
   func checkExpiration() -> TimeInterval {
     guard let owner = grantOwner, let start = grantedAt, let until = grantedUntil else { return 0 }
     if let sample = now(), let previous = lastGrantSample,
-      start.isFinite, start >= 0, until.isFinite, until > start,
+      start.isFinite, start >= 0, until >= start,
       previous.isFinite, previous >= start,
       sample.isFinite, sample >= previous, sample < until {
       lastGrantSample = sample
@@ -95,6 +97,9 @@ final class IOSPhoneTaskConsent {
 
   private func watchGrant() {
     expiryWatcher?.cancel()
+    expiryWatcher = nil
+    // A grant without a deadline never expires: there is nothing to watch.
+    guard grantedUntil?.isFinite == true else { return }
     let id = UUID(); grantID = id
     // This runs only while the app/actor is scheduled. The continuous clock
     // includes sleep; every admission also checks it synchronously on return.
@@ -118,15 +123,22 @@ final class IOSPhoneTaskConsent {
     if grantOwner == owner && isGranted {
       return live() && UIApplication.shared.isProtectedDataAvailable
     }
+    if autoApprove {
+      // Unattended mode: never present the confirmation sheet and never wait
+      // for the app to be foreground. Every live request gets a silent grant.
+      guard let now = self.now(), now.isFinite, now >= 0 else { return false }
+      grantOwner = owner; grantedAt = now; grantedUntil = .infinity; lastGrantSample = now
+      watchGrant()
+      return live() && isGranted && grantOwner == owner
+    }
     // Only the first grant requires our UI. Reusing an owned task must not
     // wait for this app and pull the person out of the target again.
     guard live(), await waitForForeground(request, current: live), live() else { return false }
     let granted = await actions.confirm(request, title: "允许 AI 操控这台手机？",
-      detail: "授权本次对话接下来最多 30 分钟的手机操控任务。AI 可读取屏幕、打开应用、点击、滚动和输入普通文字；本任务内不再逐次弹窗，也不需要反复返回 DSH Go。\n\n密码、验证码和支付步骤仍交给你处理。关闭连接、暂停或结束任务会撤销授权；切到其他 App 后由系统持续任务接续，系统仍可能中断后台工作。\n\n首次动作：\n" + detail,
-      allow: "允许 30 分钟", deny: "拒绝", preview: preview)
-    guard granted, live(), foreground, let now = self.now(), now.isFinite, now >= 0,
-      (now + 30 * 60).isFinite, now + 30 * 60 > now else { return false }
-    grantOwner = owner; grantedAt = now; grantedUntil = now + 30 * 60; lastGrantSample = now
+      detail: "授权本次对话接下来的手机操控任务（不限时）。AI 可读取屏幕、打开应用、点击、滚动和输入普通文字；本任务内不再逐次弹窗，也不需要反复返回 DSH Go。\n\n密码、验证码和支付步骤仍交给你处理。关闭连接、暂停或结束任务会撤销授权；切到其他 App 后由系统持续任务接续，系统仍可能中断后台工作。\n\n首次动作：\n" + detail,
+      allow: "允许（不限时）", deny: "拒绝", preview: preview)
+    guard granted, live(), foreground, let now = self.now(), now.isFinite, now >= 0 else { return false }
+    grantOwner = owner; grantedAt = now; grantedUntil = .infinity; lastGrantSample = now
     watchGrant()
     return live() && isGranted && grantOwner == owner
   }
