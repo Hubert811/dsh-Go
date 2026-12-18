@@ -150,5 +150,8 @@
     }
   },
   "iosPetPipChoosePetHint": "在宠物设置里选一只",
-  "iosPetPipReopen": "重新准备画中画"
+  "iosPetPipReopen": "重新准备画中画",
+  "iosPhoneProgressPill": "进度小窗",
+  "iosPhoneProgressOnHint": "进度小窗已开启 · 操控手机时显示",
+  "iosPhoneProgressOffHint": "进度小窗 · 开启后在操控手机时显示"
 }

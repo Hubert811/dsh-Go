@@ -29064,6 +29064,24 @@ abstract class L10n {
   /// **'重新准备画中画'**
   String get iosPetPipReopen;
 
+  /// No description provided for @iosPhoneProgressPill.
+  ///
+  /// In zh, this message translates to:
+  /// **'进度小窗'**
+  String get iosPhoneProgressPill;
+
+  /// No description provided for @iosPhoneProgressOnHint.
+  ///
+  /// In zh, this message translates to:
+  /// **'进度小窗已开启 · 操控手机时显示'**
+  String get iosPhoneProgressOnHint;
+
+  /// No description provided for @iosPhoneProgressOffHint.
+  ///
+  /// In zh, this message translates to:
+  /// **'进度小窗 · 开启后在操控手机时显示'**
+  String get iosPhoneProgressOffHint;
+
   /// No description provided for @launchScreenTitle.
   ///
   /// In zh, this message translates to:

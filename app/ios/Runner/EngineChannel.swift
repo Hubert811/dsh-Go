@@ -574,6 +574,9 @@ final class EngineChannel: NSObject, FlutterStreamHandler {
   private let continued = ContinuedRun()
   private let backgroundProtection = IOSBackgroundProtection()
   private var backgroundProtectionActive = false // Main-thread observation.
+  // Fork: the phone progress card's PiP audio session covers background
+  // keep-alive while it is up; the silent-audio protector steps aside.
+  private var phoneProgressCovering = false // Main-thread observation.
   private var backgroundProtectionStatus: [String: Any] = [:] // Engine queue only.
   // Main-thread sources: a native phone task may begin before Flutter's new
   // conversation has appeared in its session list.
@@ -603,7 +606,7 @@ final class EngineChannel: NSObject, FlutterStreamHandler {
       guard let self else { return }
       let audio = status["audioActive"] as? Bool == true
       let location = status["locationActive"] as? Bool == true
-      let lost = backgroundProtectionActive && !(audio || location)
+      let lost = backgroundProtectionActive && !(audio || location) && !phoneProgressCovering
       backgroundProtectionActive = audio || location
       var pauseOwner: UUID?
       if lost, UIApplication.shared.applicationState == .background {
@@ -663,6 +666,17 @@ final class EngineChannel: NSObject, FlutterStreamHandler {
       }
       let active = IOSPetOverlay.shared.isKeepingAlive
       queue.async { [self] in lifecycle.observe(pictureInPicture: active) }
+      IOSPhoneProgressOverlay.shared.onKeepingAliveChanged = { [weak self] active in
+        guard let self else { return }
+        self.phoneProgressCovering = active
+        // PiP's own audio session keeps the app alive while the card is up: the
+        // silent-audio protector yields without an error and resumes after.
+        self.backgroundProtection.update(pipCovering: active)
+        queue.async { [weak self] in
+          self?.lifecycle.observe(pictureInPicture: active)
+          self?.emitStatus()
+        }
+      }
       IOSSpeechChannel.onBackgroundCallChanged = { [weak self] active in
         guard let self else { return }
         var pauseOwner: UUID?

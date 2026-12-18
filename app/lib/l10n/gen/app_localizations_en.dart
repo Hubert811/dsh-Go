@@ -16604,6 +16604,15 @@ class L10nEn extends L10n {
   String get iosPetPipReopen => 'Get picture-in-picture ready again';
 
   @override
+  String get iosPhoneProgressPill => 'Progress window';
+
+  @override
+  String get iosPhoneProgressOnHint => 'Progress window is on · shows while the phone is operated';
+
+  @override
+  String get iosPhoneProgressOffHint => 'Progress window · turn on to show while the phone is operated';
+
+  @override
   String get launchScreenTitle => 'Launch screen';
 
   @override

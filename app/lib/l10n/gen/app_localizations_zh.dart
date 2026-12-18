@@ -15832,6 +15832,15 @@ class L10nZh extends L10n {
   String get iosPetPipReopen => '重新准备画中画';
 
   @override
+  String get iosPhoneProgressPill => '进度小窗';
+
+  @override
+  String get iosPhoneProgressOnHint => '进度小窗已开启 · 操控手机时显示';
+
+  @override
+  String get iosPhoneProgressOffHint => '进度小窗 · 开启后在操控手机时显示';
+
+  @override
   String get launchScreenTitle => '启动画面';
 
   @override

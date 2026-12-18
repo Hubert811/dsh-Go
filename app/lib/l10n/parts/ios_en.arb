@@ -126,5 +126,8 @@
   "iosPetPipErrorClosed": "Picture-in-picture was closed",
   "iosPetPipErrorOther": "Picture-in-picture stopped ({code})",
   "iosPetPipChoosePetHint": "Pick one in pet settings",
-  "iosPetPipReopen": "Get picture-in-picture ready again"
+  "iosPetPipReopen": "Get picture-in-picture ready again",
+  "iosPhoneProgressPill": "Progress window",
+  "iosPhoneProgressOnHint": "Progress window is on · shows while the phone is operated",
+  "iosPhoneProgressOffHint": "Progress window · turn on to show while the phone is operated"
 }

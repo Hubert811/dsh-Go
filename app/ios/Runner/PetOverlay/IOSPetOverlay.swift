@@ -65,6 +65,10 @@ final class IOSPetOverlay: NSObject {
       state.packID != nil && renderer?.pack?.id == state.packID
   }
 
+  /// Fork: the pet overlay, when enabled by the user, already owns the single
+  /// phone-task Picture in Picture slot; the standalone progress card steps back.
+  var petOverlayEnabled: Bool { policy.enabled }
+
   var isKeepingAlive: Bool {
     policy.hasDemand && isUsable && UIApplication.shared.isProtectedDataAvailable && picture.keepingAlive
   }

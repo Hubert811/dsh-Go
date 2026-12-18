@@ -119,6 +119,7 @@ import 'widgets/activity_strip.dart';
 import 'widgets/attachments.dart';
 import 'widgets/notice_row.dart';
 import 'widgets/permission_pill.dart';
+import 'widgets/phone_progress_pill.dart';
 import 'widgets/plus_panel.dart';
 import 'widgets/quote_chip.dart';
 import 'widgets/send_mode.dart';
@@ -2527,6 +2528,10 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
     final capsule = generate == null
         ? null
         : GenerateCapsule(params: generate, onTap: () => _openGenerateSheet(generate), onExit: _exitGenerate);
+    // Fork: the in-chat switch for the iOS phone-progress Picture-in-Picture card.
+    final progress = sessionId == null || defaultTargetPlatform != TargetPlatform.iOS
+        ? null
+        : const PhoneProgressPill();
     Widget? pill;
     if (!risk) {
       // Beside the activity strip ([_stripRisk]).
@@ -2543,12 +2548,24 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
         );
       }
     }
-    if (capsule == null) return pill;
-    if (pill == null) return capsule;
+    final Widget? leading;
+    if (progress == null) {
+      leading = pill;
+    } else if (pill == null) {
+      leading = progress;
+    } else {
+      leading = Row(mainAxisSize: MainAxisSize.min, children: [
+        progress,
+        const SizedBox(width: 6),
+        pill,
+      ]);
+    }
+    if (capsule == null) return leading;
+    if (leading == null) return capsule;
     return Row(
       mainAxisSize: MainAxisSize.min,
       children: [
-        pill,
+        leading,
         const SizedBox(width: GenerateCapsuleMetrics.gap),
         Flexible(child: capsule),
       ],

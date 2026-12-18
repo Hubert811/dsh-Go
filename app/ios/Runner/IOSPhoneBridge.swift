@@ -42,7 +42,8 @@ final class IOSPhoneBridge: NSObject, URLSessionTaskDelegate {
       let clear = dlsym(nativeLibrary, "dsh_ios_phone_clear") else { throw CocoaError(.executableNotLoadable) }
     nativeArm = unsafeBitCast(arm, to: Arm.self)
     nativeClear = unsafeBitCast(clear, to: Clear.self)
-    self.actions = IOSPhoneActions(presenter: presenter)
+    // Fork: unattended phone control — actions run without confirmation sheets.
+    self.actions = IOSPhoneActions(presenter: presenter, autoApprove: true)
     self.browser = IOSBrowser(actions: actions, presenter: presenter)
     self.runner = IOSPhoneRunner(actions: actions)
     self.system = IOSSystemTools(actions: actions, presenter: presenter)
@@ -164,6 +165,16 @@ final class IOSPhoneBridge: NSObject, URLSessionTaskDelegate {
   private func current(_ request: IOSPhoneRequest) -> Bool {
     runId == request.runId && active?.id == request.id && runtimeCurrent()
   }
+
+  /// Fork: one short step sentence for the progress card and the pet overlay
+  /// footer. Only runner requests carry a phone task, so other kinds answer nil.
+  func progressLine(for request: IOSPhoneRequest) -> String? {
+    switch request.action.kind {
+    case "runner-call": return runner.progressDescription(for: request)
+    case "runner-handoff": return "请你接手"
+    default: return nil
+    }
+  }
   private func readEndpoint() throws -> URL? {
     guard let directory, let runId else { return nil }
     let path = directory.appendingPathComponent("endpoint.json")
@@ -276,7 +287,7 @@ final class IOSPhoneBridge: NSObject, URLSessionTaskDelegate {
           guard self.current(request) else { return }
           var values: [String: Any]
           if kind.hasPrefix("runner-") {
-            IOSPhoneControl.shared.update(.reviewResult, request: request, bridge: self)
+            IOSPhoneControl.shared.update(.reviewResult, request: request, bridge: self, outcome: result)
             values = IOSPhoneResultEnvelope.values(requestID: request.id, runID: request.runId, outcome: result)
           } else {
             values = ["id": request.id, "text": result.text, "isError": result.isError]
@@ -340,6 +351,11 @@ final class IOSPhoneControl: NSObject, FlutterStreamHandler {
   private var owner: String?
   private var ownerRunID: String?
   private var requestID: String?
+  // Fork: progress card state for the unattended control card overlay.
+  private var progressTitle: String?
+  private var progressStep = 0
+  private var progressRequestID: String?
+  private var progressPhrase: String?
   private var active = false
   private var stopped = false
   private var finishing = false
@@ -352,6 +368,7 @@ final class IOSPhoneControl: NSObject, FlutterStreamHandler {
     guard id == taskID, active, !paused else { return }
     paused = true; requestID = nil
     IOSPetOverlay.shared.updatePhoneTask(id: id, line: "已暂停，回 App 继续")
+    IOSPhoneProgressOverlay.shared.setState(taskID: id, state: .paused)
     bridge?.pausePhoneTask(); emit()
   }
   func resumePhoneTask(id: Int) {
@@ -359,6 +376,7 @@ final class IOSPhoneControl: NSObject, FlutterStreamHandler {
       UIApplication.shared.isProtectedDataAvailable else { return }
     paused = false
     IOSPetOverlay.shared.updatePhoneTask(id: id, line: "等待下一次确认")
+    IOSPhoneProgressOverlay.shared.setState(taskID: id, state: .running("等待下一次确认"))
     emit()
   }
   func stopPhoneTaskConfirmed(id: Int) { if id == taskID, active { stop() } }
@@ -371,6 +389,13 @@ final class IOSPhoneControl: NSObject, FlutterStreamHandler {
       let args = call.arguments as? [String: Any] ?? [:]
       switch call.method {
       case "status": result(self.status())
+      case "progressOverlayStatus": result(IOSPhoneProgressOverlay.shared.statusSnapshot)
+      case "setProgressOverlay":
+        guard let on = args["enabled"] as? Bool else {
+          return result(FlutterError(code: "phone_arguments", message: "Invalid progress overlay arguments", details: nil))
+        }
+        IOSPhoneProgressOverlay.shared.setEnabled(on)
+        result(IOSPhoneProgressOverlay.shared.statusSnapshot)
       case "setEnabled":
         guard let value = args["enabled"] as? Bool else { return result(false) }
         UserDefaults.standard.set(value, forKey: "dsh.ios.phone.enabled")
@@ -400,6 +425,7 @@ final class IOSPhoneControl: NSObject, FlutterStreamHandler {
             if reply["closed"] as? Bool == true {
               self.active = false; self.paused = false; self.requestID = nil
               IOSPetOverlay.shared.endPhoneTask(id: id)
+              IOSPhoneProgressOverlay.shared.finish(taskID: id, state: .ended)
               self.emit()
             }
           }
@@ -417,6 +443,8 @@ final class IOSPhoneControl: NSObject, FlutterStreamHandler {
     if !active || owner != request.owner.sessionId || ownerRunID != request.runId {
       taskID += 1; owner = request.owner.sessionId; ownerRunID = request.runId
       active = true; stopped = false; finishing = false; paused = false
+      progressTitle = nil; progressStep = 0; progressRequestID = nil; progressPhrase = nil
+      IOSPhoneProgressOverlay.shared.begin(taskID: taskID)
       IOSPetOverlay.shared.beginPhoneTask(id: taskID, sessionID: request.owner.sessionId,
         line: Phase.awaitingConfirmation.line)
       #if DSH_PHONE_SELF_RUNNER_DIAGNOSTICS
@@ -429,16 +457,52 @@ final class IOSPhoneControl: NSObject, FlutterStreamHandler {
   }
   /// Only native fixed phases enter PiP; never tool arguments or clipboard data.
   /// A late callback cannot update a newer request, task, or runtime owner.
-  func update(_ phase: Phase, request: IOSPhoneRequest, bridge: IOSPhoneBridge) {
+  /// Fork: one step sentence is derived natively per request and fanned out to
+  /// the pet overlay footer and the standalone progress card.
+  func update(_ phase: Phase, request: IOSPhoneRequest, bridge: IOSPhoneBridge,
+              outcome: IOSPhoneOutcome? = nil) {
     guard self.bridge === bridge, active, !paused,
       owner == request.owner.sessionId, ownerRunID == request.runId,
       requestID == request.id else { return }
-    IOSPetOverlay.shared.updatePhoneTask(id: taskID, line: phase.line)
+    if progressRequestID != request.id {
+      progressRequestID = request.id
+      progressStep += 1
+      progressPhrase = bridge.progressLine(for: request)
+      if let plan = try? IOSPhoneOperation(request), plan.method == .open,
+        let app = plan.parameters["app"] as? String, !app.isEmpty, app.utf8.count <= 40 {
+        progressTitle = app
+      }
+    }
+    let line = progressPhrase.map { "第 \(progressStep) 步 · \($0)" } ?? phase.line
+    IOSPetOverlay.shared.updatePhoneTask(id: taskID, line: line)
+    let state: IOSPhoneProgressOverlay.Card.State
+    if let outcome {
+      state = outcome.isError ? .failed(Self.shortFailure(outcome.text)) : .done
+    } else {
+      let detail: String
+      switch phase {
+      case .awaitingConfirmation: detail = "准备中…"
+      case .connecting: detail = "连接中…"
+      case .executing: detail = "执行中…"
+      case .reviewResult: detail = "已完成一步"
+      }
+      state = .running(detail)
+    }
+    IOSPhoneProgressOverlay.shared.update(taskID: taskID,
+      card: .init(title: progressTitle, line: line, state: state))
   }
+  private static func shortFailure(_ text: String) -> String {
+    let first = text.split(separator: "\n").first.map(String.init) ?? text
+    let trimmed = first.trimmingCharacters(in: .whitespaces)
+    if trimmed.isEmpty { return "未完成" }
+    return trimmed.count <= 24 ? trimmed : String(trimmed.prefix(24)) + "…"
+  }
+  /// Fork: drops every progress card and identity when the engine retires.
   func retire(_ bridge: IOSPhoneBridge) {
     guard self.bridge === bridge else { return }
     active = false; stopped = false; finishing = false; paused = false; requestID = nil
     IOSPetOverlay.shared.endPhoneTask(id: taskID)
+    IOSPhoneProgressOverlay.shared.reset()
     self.bridge = nil
     emit()
   }
@@ -446,6 +510,7 @@ final class IOSPhoneControl: NSObject, FlutterStreamHandler {
     bridge?.stopPhoneTask()
     active = false; stopped = true; finishing = false; paused = false; requestID = nil
     IOSPetOverlay.shared.endPhoneTask(id: taskID)
+    IOSPhoneProgressOverlay.shared.finish(taskID: taskID, state: .stopped)
     emit()
   }
   private func status() -> [String: Any] {
@@ -462,4 +527,397 @@ final class IOSPhoneControl: NSObject, FlutterStreamHandler {
     sink = events; emit(); return nil
   }
   func onCancel(withArguments arguments: Any?) -> FlutterError? { sink = nil; return nil }
+}
+
+
+/// Fork: phone-progress card over system Picture in Picture. A single in-chat
+/// pill (「进度小窗」) is the switch: turning it on spawns the floating card
+/// at once and keeps it; with no phone-control task it shows 待命中, and a
+/// task only updates its content. Turning the pill off (or closing the PiP
+/// window) puts it away. The PiP mechanics reuse the pet overlay's
+/// sample-buffer source; when the pet overlay itself is enabled it remains
+/// the PiP presenter.
+@MainActor
+final class IOSPhoneProgressOverlay: NSObject {
+  static let shared = IOSPhoneProgressOverlay()
+  private static let enabledKey = "dsh.ios.phone.progressOverlay.enabled"
+  private static let baseSize = CGSize(width: 480, height: 318)
+  private static let finishDelay: TimeInterval = 2.0
+  private static let idleCard = Card(title: nil, line: "等待手机操控任务", state: .idle)
+
+  struct Card: Equatable {
+    enum State: Equatable {
+      case idle
+      case running(String)
+      case done
+      case failed(String)
+      case paused
+      case stopped
+      case ended
+    }
+    var title: String?
+    var line: String
+    var state: State
+  }
+
+  private let picture = PetOverlayPictureInPicture()
+  private let defaults = UserDefaults.standard
+  private var card: Card?
+  private var taskID: Int?
+  private var lastError: String?
+  private var finishTimer: Timer?
+  private var retryTimer: Timer?
+  private var heartbeat: Timer?
+  private var constraints: [NSLayoutConstraint] = []
+  private var outputSize = IOSPhoneProgressOverlay.baseSize
+  private var lastRenderKey: RenderKey?
+  private var lastImage: CGImage?
+  private var startInFlight = false
+  private var deliberateStop = false
+  private var lastPictureActive = false
+  private var insidePictureChange = false
+  private let center = NotificationCenter.default
+  private var observations: [NSObjectProtocol] = []
+
+  private struct RenderKey: Equatable {
+    let card: Card
+    let width: Int
+    let height: Int
+  }
+
+  /// Fork: mirrors the pet overlay's keep-alive signal so the engine knows the
+  /// PiP-backed session covers background running while the card is up.
+  var onKeepingAliveChanged: ((Bool) -> Void)?
+  private var publishedKeepingAlive = false
+  var isKeepingAlive: Bool {
+    isShowing && UIApplication.shared.isProtectedDataAvailable && picture.keepingAlive
+  }
+  private func publishKeepingAlive() {
+    let alive = isKeepingAlive
+    guard alive != publishedKeepingAlive else { return }
+    publishedKeepingAlive = alive
+    onKeepingAliveChanged?(alive)
+  }
+
+  /// In-chat switch state; off unless the user turned it on.
+  var enabled: Bool { defaults.bool(forKey: Self.enabledKey) }
+  func setEnabled(_ on: Bool) {
+    guard on != enabled else { return }
+    defaults.set(on, forKey: Self.enabledKey)
+    if on {
+      lastError = nil
+      if card == nil { card = Self.idleCard }
+      evaluate()
+      renderNow(force: true)
+    } else {
+      finishTimer?.invalidate(); finishTimer = nil
+      card = nil
+      stopPresenting()
+    }
+    publishKeepingAlive()
+  }
+  private var petTakesOver: Bool { IOSPetOverlay.shared.petOverlayEnabled }
+
+  var statusSnapshot: [String: Any] {
+    ["enabled": enabled, "showing": isShowing, "pipActive": picture.active,
+     "taskActive": taskID != nil, "petTakesOver": petTakesOver, "supported": picture.supported,
+     "errorCode": lastError.map { $0 as Any } ?? NSNull()]
+  }
+  private var isShowing: Bool {
+    enabled && card != nil && !petTakesOver && lastError == nil
+  }
+
+  private override init() {
+    super.init()
+    if enabled { card = Self.idleCard }
+    picture.onChange = { [weak self] in self?.pictureChanged() }
+    picture.onFailure = { [weak self] code in
+      guard let self else { return }
+      self.lastError = code
+      self.startInFlight = false
+      self.stopPresenting()
+    }
+    picture.onUnexpectedStop = { [weak self] in
+      // The user closed the floating card from its own window.
+      self?.defaults.set(false, forKey: Self.enabledKey)
+    }
+    picture.onSetPlaying = { _ in
+      // A card is not media; the system pause control stays inert so a task
+      // is paused only from DSH Go itself.
+      return true
+    }
+    picture.onRestore = { [weak self] completion in
+      guard self != nil, let bundle = Bundle.main.bundleIdentifier else { completion(false); return }
+      completion(IOSPhoneCoreActions.requestForeground(bundle))
+    }
+    picture.onRenderSize = { [weak self] requested in
+      guard let self else { return }
+      let width = min(960, max(480, (requested.width / 2).rounded(.up) * 2))
+      let height = (width * 318 / 480 / 2).rounded(.up) * 2
+      let size = CGSize(width: width, height: height)
+      if self.outputSize != size {
+        self.outputSize = size
+        self.renderNow(force: true)
+      }
+    }
+    observations.append(center.addObserver(forName: UIApplication.didBecomeActiveNotification,
+      object: nil, queue: .main) { [weak self] _ in Task { @MainActor in self?.becameActive() } })
+    observations.append(center.addObserver(forName: UIApplication.didEnterBackgroundNotification,
+      object: nil, queue: .main) { [weak self] _ in Task { @MainActor in self?.evaluate() } })
+    observations.append(center.addObserver(forName: UIApplication.protectedDataWillBecomeUnavailableNotification,
+      object: nil, queue: .main) { [weak self] _ in Task { @MainActor in self?.stopPresenting() } })
+  }
+
+  func begin(taskID: Int) {
+    finishTimer?.invalidate(); finishTimer = nil
+    retryTimer?.invalidate(); retryTimer = nil
+    self.taskID = taskID
+    // Same exclusion the pet overlay uses during phone tasks: the card's text
+    // must not pollute the agent's screenshots/OCR.
+    picture.sourceView.displayLayer.preventsCapture = true
+    if enabled { card = Self.idleCard }
+    lastError = nil
+    startInFlight = false
+    deliberateStop = false
+    lastRenderKey = nil
+    lastImage = nil
+  }
+
+  func update(taskID: Int, card: Card) {
+    guard self.taskID == taskID else { return }
+    finishTimer?.invalidate(); finishTimer = nil
+    self.card = card
+    evaluate()
+    renderNow(force: true)
+  }
+
+  func setState(taskID: Int, state: Card.State) {
+    guard self.taskID == taskID, var current = card else { return }
+    current.state = state
+    card = current
+    evaluate()
+    renderNow(force: true)
+  }
+
+  /// Task ended: keep the final state briefly, then back to 待命中. The floating
+  /// window itself stays as long as the in-chat switch is on.
+  func finish(taskID: Int, state: Card.State) {
+    guard self.taskID == taskID else { return }
+    if var current = card, isShowing {
+      current.state = state
+      card = current
+      renderNow(force: true)
+      finishTimer?.invalidate()
+      finishTimer = Timer.scheduledTimer(withTimeInterval: Self.finishDelay, repeats: false) { [weak self] _ in
+        Task { @MainActor in self?.taskEnded() }
+      }
+    } else {
+      taskEnded()
+    }
+  }
+
+  /// Engine retired: no task survives it; the saved toggle stays as the user set it.
+  func reset() {
+    lastError = nil
+    taskEnded()
+  }
+
+  private func taskEnded() {
+    finishTimer?.invalidate(); finishTimer = nil
+    retryTimer?.invalidate(); retryTimer = nil
+    taskID = nil
+    picture.sourceView.displayLayer.preventsCapture = false
+    card = enabled ? Self.idleCard : nil
+    lastRenderKey = nil
+    startInFlight = false
+    evaluate()
+    renderNow(force: true)
+  }
+
+  private func stopPresenting() {
+    retryTimer?.invalidate(); retryTimer = nil
+    heartbeat?.invalidate(); heartbeat = nil
+    deliberateStop = true
+    startInFlight = false
+    detachSource()
+    picture.stop()
+    publishKeepingAlive()
+  }
+
+  private func evaluate() {
+    guard isShowing else {
+      stopPresenting()
+      return
+    }
+    if heartbeat == nil {
+      heartbeat = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+        Task { @MainActor in self?.heartbeatTick() }
+      }
+    }
+    guard UIApplication.shared.applicationState == .active else {
+      publishKeepingAlive()
+      return
+    }
+    deliberateStop = false
+    attachSource()
+    if picture.active {
+      // The floating window already shows the card: hide the inline copy.
+      picture.sourceView.isHidden = true
+    } else {
+      do { try picture.prepareInline() }
+      catch {
+        let code = (error as? PetOverlayPackFailure)?.code ?? "phone_progress_pip_unavailable"
+        if code != "overlay_source_missing" {
+          lastError = code
+          stopPresenting()
+          return
+        }
+      }
+      if picture.possible, !startInFlight, picture.startFromUser() { startInFlight = true }
+    }
+    publishKeepingAlive()
+  }
+
+  /// One frame a second keeps the sample-buffer renderer fed while the card
+  /// is static; the pet overlay's animation frames serve the same purpose.
+  private func heartbeatTick() {
+    guard isShowing, let image = lastImage else { return }
+    _ = try? picture.enqueue(image)
+  }
+
+  private func pictureChanged() {
+    // stop() synchronously calls onChange again: without this guard
+    // evaluate -> stopPresenting -> stop -> onChange would recurse forever.
+    guard !insidePictureChange else { return }
+    insidePictureChange = true
+    defer { insidePictureChange = false }
+    let active = picture.active
+    if active { startInFlight = false }
+    if lastPictureActive, !active, enabled, !deliberateStop {
+      // The window was closed from the outside (X button, swipe, restore tap,
+      // or the system): bring the in-chat switch along so both agree.
+      defaults.set(false, forKey: Self.enabledKey)
+    }
+    lastPictureActive = active
+    evaluate()
+    renderNow(force: false)
+    publishKeepingAlive()
+  }
+
+  private func becameActive() {
+    evaluate()
+    renderNow(force: true)
+  }
+
+  private func attachSource() {
+    guard UIApplication.shared.applicationState == .active,
+      let window = foregroundWindow() else { return }
+    let source = picture.sourceView
+    if source.superview !== window {
+      detachSource()
+      window.addSubview(source)
+      source.translatesAutoresizingMaskIntoConstraints = false
+      constraints = [source.widthAnchor.constraint(equalToConstant: 160),
+        source.heightAnchor.constraint(equalToConstant: 106),
+        source.trailingAnchor.constraint(equalTo: window.safeAreaLayoutGuide.trailingAnchor, constant: -12),
+        source.topAnchor.constraint(equalTo: window.safeAreaLayoutGuide.topAnchor, constant: 60)]
+      NSLayoutConstraint.activate(constraints)
+    }
+    source.isHidden = false
+    source.superview?.layoutIfNeeded()
+  }
+
+  private func detachSource() {
+    NSLayoutConstraint.deactivate(constraints)
+    constraints.removeAll()
+    picture.sourceView.isHidden = false
+    picture.sourceView.removeFromSuperview()
+  }
+
+  private func foregroundWindow() -> UIWindow? {
+    UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+      .filter { $0.activationState == .foregroundActive || $0.activationState == .foregroundInactive }
+      .flatMap { $0.windows }.first { $0.isKeyWindow }
+  }
+
+  private func renderNow(force: Bool) {
+    guard isShowing, let card else { return }
+    let size = outputSize
+    let key = RenderKey(card: card, width: Int(size.width), height: Int(size.height))
+    if !force, key == lastRenderKey { return }
+    guard let image = Self.render(card: card, size: size) else { return }
+    lastImage = image
+    do {
+      if try picture.enqueue(image) { lastRenderKey = key }
+      else {
+        retryTimer?.invalidate()
+        retryTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: false) { [weak self] _ in
+          Task { @MainActor in self?.renderNow(force: true) }
+        }
+      }
+    } catch {
+      lastError = "phone_progress_render_failed"
+      stopPresenting()
+    }
+  }
+
+  private static func render(card: Card, size: CGSize) -> CGImage? {
+    guard size.width >= 160, size.height >= 106 else { return nil }
+    let format = UIGraphicsImageRendererFormat()
+    format.scale = 1
+    format.opaque = true
+    format.preferredRange = .standard
+    let k = size.width / 480
+    let margin = 28 * k
+    let rendered = UIGraphicsImageRenderer(size: size, format: format).image { context in
+      UIColor(red: 0.06, green: 0.09, blue: 0.13, alpha: 1).setFill()
+      context.fill(CGRect(origin: .zero, size: size))
+      let header: String
+      if case .idle = card.state {
+        header = "DSH 手机操控"
+      } else {
+        header = "DSH 正在操作" + (card.title.flatMap { $0.isEmpty ? nil : " · \($0)" } ?? "")
+      }
+      draw(header, in: CGRect(x: margin, y: 28 * k, width: size.width - 2 * margin, height: 26 * k),
+        size: 19 * k, color: UIColor(white: 0.62, alpha: 1), weight: .medium)
+      draw(card.line, in: CGRect(x: margin, y: 86 * k, width: size.width - 2 * margin, height: 130 * k),
+        size: 31 * k, color: UIColor(white: 0.97, alpha: 1), weight: .semibold)
+      let (text, color) = footer(card.state)
+      color.setFill()
+      UIBezierPath(ovalIn: CGRect(x: margin, y: size.height - 57 * k, width: 11 * k, height: 11 * k)).fill()
+      draw(text, in: CGRect(x: margin + 20 * k, y: size.height - 68 * k,
+        width: size.width - 2 * margin - 20 * k, height: 32 * k),
+        size: 19 * k, color: color, weight: .medium)
+    }
+    return rendered.cgImage
+  }
+
+  private static func footer(_ state: Card.State) -> (String, UIColor) {
+    switch state {
+    case .idle:
+      return ("待命中", UIColor(white: 0.62, alpha: 1))
+    case .running(let detail):
+      return (detail.isEmpty ? "执行中…" : detail, UIColor(red: 0.36, green: 0.78, blue: 0.98, alpha: 1))
+    case .done:
+      return ("✓ 已完成", UIColor(red: 0.36, green: 0.86, blue: 0.56, alpha: 1))
+    case .failed(let message):
+      return ("✗ \(message)", UIColor(red: 1.0, green: 0.63, blue: 0.40, alpha: 1))
+    case .paused:
+      return ("已暂停 · 回到 DSH Go 继续", UIColor(red: 0.98, green: 0.80, blue: 0.35, alpha: 1))
+    case .stopped:
+      return ("已停止", UIColor(white: 0.62, alpha: 1))
+    case .ended:
+      return ("任务结束", UIColor(white: 0.62, alpha: 1))
+    }
+  }
+
+  private static func draw(_ text: String, in rect: CGRect, size: CGFloat,
+                           color: UIColor, weight: UIFont.Weight) {
+    let paragraph = NSMutableParagraphStyle()
+    paragraph.alignment = .left
+    paragraph.lineBreakMode = .byTruncatingTail
+    (text as NSString).draw(with: rect, options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine],
+      attributes: [.font: UIFont.systemFont(ofSize: size, weight: weight),
+        .foregroundColor: color, .paragraphStyle: paragraph], context: nil)
+  }
 }

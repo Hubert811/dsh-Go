@@ -26,6 +26,9 @@ final class IOSBackgroundProtection: NSObject, CLLocationManagerDelegate, AVAudi
   private let defaults: UserDefaults
   private let location = CLLocationManager()
   private let audio = IOSAudioSessionLease(role: .backgroundProtection)
+  // Fork: while a phone progress card's PiP keeps the app alive, the silent
+  // audio protector yields instead of colliding with the PiP audio lease.
+  private var pipCovering = false
   private var player: AVAudioPlayer?
   private var locationRequested = false
   private var locationActive = false
@@ -86,11 +89,13 @@ final class IOSBackgroundProtection: NSObject, CLLocationManagerDelegate, AVAudi
     return status()
   }
 
-  func update(engineRunning: Bool? = nil, taskRunning: Bool? = nil, background: Bool? = nil) {
+  func update(engineRunning: Bool? = nil, taskRunning: Bool? = nil, background: Bool? = nil,
+              pipCovering covering: Bool? = nil) {
     precondition(Thread.isMainThread)
     if let engineRunning { policy.engineRunning = engineRunning }
     if let taskRunning { policy.taskRunning = taskRunning }
     if let background { policy.background = background }
+    if let covering { pipCovering = covering }
     reconcile()
   }
 
@@ -131,7 +136,7 @@ final class IOSBackgroundProtection: NSObject, CLLocationManagerDelegate, AVAudi
   }
 
   private func reconcile() {
-    if !policy.wantsAudio {
+    if !policy.wantsAudio || pipCovering {
       stopAudio()
       audioError = nil
     } else if audioError == nil, player == nil { startAudio() }
