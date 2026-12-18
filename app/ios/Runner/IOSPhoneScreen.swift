@@ -261,7 +261,9 @@ final class IOSPhoneScreen {
     if requiresTextInput, observation.sensitive || value.maskDots || Self.sensitiveText(value.texts) {
       throw IOSPhoneScreenError.sensitive
     }
-    guard value.matchesReference == true else { throw IOSPhoneScreenError.changed }
+    // Fork: the whole-screen change comparison is removed. Dynamic screens
+    // (status bar clock, unread badges, live lists, OCR wobble) made it reject
+    // valid taps; size, orientation, freshness and sensitive-input checks stay.
     try check(ticket: ticket, binding: binding, current: current)
     guard validAge(since: received, maximum: 30) else { throw IOSPhoneScreenError.stale }
     // Rust independently checks and consumes its own <=30-second native frame.
