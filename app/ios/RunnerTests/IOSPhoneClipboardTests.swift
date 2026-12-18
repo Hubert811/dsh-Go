@@ -416,6 +416,39 @@ final class IOSPhoneClipboardTests: XCTestCase {
     try await f.clipboard.restore(id: fresh, current: { true })
   }
 
+  func testUnattendedAutoRestoreRestoresOwnedAndDropsChangedClipboard() async throws {
+    let owned = fixture()
+    let original = owned.board.items
+    let id = try await begin(owned)
+    try owned.clipboard.validateForPaste(id, current: { owned.state.current })
+    owned.clipboard.requestRestore(id)
+    XCTAssertTrue(owned.clipboard.hasPendingRestore)
+    let restored = await owned.clipboard.autoRestore(current: { owned.state.current })
+    XCTAssertTrue(restored)
+    XCTAssertEqual(owned.board.items, original)
+    XCTAssertFalse(owned.clipboard.hasPendingRestore)
+
+    let changed = fixture()
+    let saved = try await begin(changed)
+    try changed.clipboard.validateForPaste(saved, current: { changed.state.current })
+    changed.clipboard.requestRestore(saved)
+    let external = [[Self.textType: Data("synthetic external copy".utf8)]]
+    changed.board.externalWrite(external)
+    let dropped = await changed.clipboard.autoRestore(current: { changed.state.current })
+    XCTAssertTrue(dropped)
+    XCTAssertEqual(changed.board.items, external)
+    XCTAssertFalse(changed.clipboard.hasPendingRestore)
+
+    let away = fixture()
+    let awayID = try await begin(away)
+    try away.clipboard.validateForPaste(awayID, current: { away.state.current })
+    away.clipboard.requestRestore(awayID)
+    away.state.foreground = false
+    let refused = await away.clipboard.autoRestore(current: { away.state.current })
+    XCTAssertFalse(refused)
+    XCTAssertTrue(away.clipboard.hasPendingRestore)
+  }
+
   func testOverwriteOfExternalContentsRequiresExplicitMethodArgument() async throws {
     let f = fixture()
     let original = f.board.items

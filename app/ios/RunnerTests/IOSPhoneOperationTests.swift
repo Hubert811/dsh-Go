@@ -171,7 +171,7 @@ final class IOSPhoneOperationTests: XCTestCase {
   }
 
   func testASCIIIsValidatedAsACompleteBoundedString() throws {
-    let maximum = String(repeating: "a", count: 1024)
+    let maximum = String(repeating: "a", count: 256)
     let accepted = try type(maximum)
     XCTAssertTrue(accepted.text == maximum)
     XCTAssertFalse(accepted.usesClipboard)

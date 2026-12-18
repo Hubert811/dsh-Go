@@ -38,6 +38,22 @@ test('with the app away, ordinary system actions wait for the foreground', async
   assert.equal((await phone).isError, true);
 });
 
+test('with the app away, a URL open is claimable but other system actions still wait', async t => {
+  const { bridge, post, execution } = await fixture(t);
+  const notify = bridge.call('notify', { title: 'a', text: 'b' }, execution);
+  const opened = bridge.call('open', { url: 'https://example.com' }, { ...execution, callId: 'call-2' });
+  const claimed = (await post('/claim', { background: true })).body.request;
+  assert.equal(claimed.action.kind, 'open');
+  await post('/begin', { id: claimed.id });
+  await post('/result', { id: claimed.id, text: 'opened', isError: false });
+  assert.equal((await opened).isError, false);
+  assert.equal((await post('/claim', { background: true })).body.request, null);
+  const front = (await post('/claim')).body.request;
+  assert.equal(front.action.kind, 'notify');
+  await post('/result', { id: front.id, text: 'declined', isError: true });
+  assert.equal((await notify).isError, true);
+});
+
 test('a task can claim successive runner observations in the background', async t => {
   const { bridge, post, execution } = await fixture(t);
   for (let index = 0; index < 2; index++) {

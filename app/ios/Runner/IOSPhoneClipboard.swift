@@ -51,7 +51,9 @@ final class IOSPhoneClipboard {
   static let shared = IOSPhoneClipboard(client: IOSPhoneSystemPasteboard())
   // A short dispatch window reduces exposure but cannot attest which contents
   // an external target will paste. It is separate from UIKit's item expiry.
-  static let pasteLifetime: TimeInterval = 12
+  // Fork: 20s instead of 12s leaves room for the unattended foreground round
+  // trip (return to the target, capture, revalidate and inspect before pasting).
+  static let pasteLifetime: TimeInterval = 20
   struct Prepared<Focus> {
     let id: UUID
     let focus: Focus
@@ -206,6 +208,20 @@ final class IOSPhoneClipboard {
         try? await self.restore(id: id, overwriteChanged: false, current: { self.lease === saved && !saved.pasteAttempted })
       }
     }
+  }
+
+  /// Fork: unattended restore. The caller must already have brought the app to
+  /// the foreground. Restores the original clipboard while our temporary
+  /// contents are still there; if the clipboard changed underneath, leaves the
+  /// newer contents in place and only drops the in-memory copy.
+  func autoRestore(current: @escaping () -> Bool) async -> Bool {
+    guard lease != nil else { return true }
+    do {
+      try await restore(id: nil, overwriteChanged: false, current: current)
+    } catch IOSPhoneClipboardError.changed {
+      try? discardSaved(id: nil)
+    } catch { return false }
+    return lease == nil
   }
 
   /// overwriteChanged may be true only following the separate foreground sheet

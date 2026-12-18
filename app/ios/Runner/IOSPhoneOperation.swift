@@ -50,8 +50,10 @@ struct IOSPhoneOperation {
       guard !text.unicodeScalars.contains(where: Self.isConsentControl) else {
         throw IOSPhoneOperationError(message: "输入含不支持的控制或不可见字符，没有派发任何按键。")
       }
-      if text.utf8.allSatisfy({ $0 < 128 }), text.utf8.count > 1024 {
-        throw IOSPhoneOperationError(message: "ASCII 输入超过 1024 字节，没有截断或分批输入。")
+      // Fork: 256 instead of 1024 — human-paced key gaps need the bounded
+      // native deadline for the whole sequence.
+      if text.utf8.allSatisfy({ $0 < 128 }), text.utf8.count > 256 {
+        throw IOSPhoneOperationError(message: "ASCII 输入超过 256 字节，没有截断或分批输入。")
       }
       // Short all-digit strings commonly represent OTP/PIN/CVV. Refuse this
       // conservative class even if OCR failed to recognize the nearby label.

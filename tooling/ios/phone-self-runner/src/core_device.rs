@@ -23,7 +23,7 @@ const MAX_REQUEST: usize = 16 * 1024;
 const MAX_JSON: usize = 8192;
 const MAX_PNG: usize = 16 * 1024 * 1024;
 const MAX_APPS: usize = 1024 * 1024;
-const MAX_ASCII: usize = 1024;
+const MAX_ASCII: usize = 256;
 const FRAME_LIFETIME_NS: u64 = 30_000_000_000;
 const SCREEN: &str = "com.apple.coredevice.screencaptureservice";
 const APPS: &str = "com.apple.coredevice.appservice";
@@ -809,7 +809,7 @@ impl Session {
                     x: normalized(aim_x), y: normalized(aim_y) });
                 let touch = self.touch.as_mut().unwrap();
                 acted.store(true, Ordering::Release);
-                tokio::time::sleep(Duration::from_millis(human_range(90.0, 320.0) as u64)).await;
+                tokio::time::sleep(Duration::from_millis(human_range(150.0, 450.0) as u64)).await;
                 touch.client.send_touchscreen(TOUCHSCREEN_STATE_CONTACT, touch.x, touch.y, None).await.map_err(|_| SERVICE)?;
                 tokio::time::sleep(Duration::from_millis(press_ms)).await;
                 self.release_touch().await?;
@@ -845,7 +845,7 @@ impl Session {
                 self.home = Some(client);
                 acted.store(true, Ordering::Release);
                 self.home.as_mut().unwrap().send_button(0x0c, 0x40, ButtonState::Down).await.map_err(|_| SERVICE)?;
-                tokio::time::sleep(Duration::from_millis(80)).await;
+                tokio::time::sleep(Duration::from_millis(human_range(55.0, 140.0) as u64)).await;
                 self.release_home().await?;
             }
             Input::Key { key, .. } => {
@@ -862,7 +862,10 @@ impl Session {
                 for byte in text.bytes() {
                     let (usage, shift) = ascii_key(byte).ok_or(PROTOCOL)?;
                     self.keystroke(usage, shift, false, acted).await?;
-                    tokio::time::sleep(Duration::from_millis(human_range(8.0, 36.0) as u64)).await;
+                    // Human typing: uneven key gaps and an occasional longer pause.
+                    let mut pause = human_range(20.0, 90.0);
+                    if human_rand() % 100 < 3 { pause += human_range(150.0, 400.0); }
+                    tokio::time::sleep(Duration::from_millis(pause as u64)).await;
                 }
                 self.remove_keyboard().await?;
             }
@@ -940,9 +943,9 @@ impl Session {
         if command { pressed.push(KeyboardUsage::new(0xe3).map_err(|_| PROTOCOL)?); }
         acted.store(true, Ordering::Release);
         keyboard.client.set_main_keyboard_usages(&mut keyboard.service, pressed).await.map_err(|_| SERVICE)?;
-        tokio::time::sleep(Duration::from_millis(12)).await;
+        tokio::time::sleep(Duration::from_millis(human_range(30.0, 65.0) as u64)).await;
         keyboard.client.set_main_keyboard_usages(&mut keyboard.service, []).await.map_err(|_| SERVICE)?;
-        tokio::time::sleep(Duration::from_millis(12)).await;
+        tokio::time::sleep(Duration::from_millis(human_range(8.0, 20.0) as u64)).await;
         Ok(())
     }
     async fn remove_keyboard(&mut self) -> Result<(), Failure> {
@@ -1569,7 +1572,7 @@ mod tests {
             json!({"op":"swipe","fromX":0.1,"fromY":0.8,"toX":0.1,"toY":0.2,"durationMs":300,"nativeFrameId":FRAME_ID}),
             json!({"op":"ascii","text":"Hello !~","nativeFrameId":FRAME_ID}),
             json!({"op":"ascii","text":"Replace","replace":true,"nativeFrameId":FRAME_ID}),
-            json!({"op":"ascii","text":"a".repeat(1024),"nativeFrameId":FRAME_ID}),
+            json!({"op":"ascii","text":"a".repeat(MAX_ASCII),"nativeFrameId":FRAME_ID}),
             json!({"op":"key","key":"arrowLeft","nativeFrameId":FRAME_ID}),
             json!({"op":"key","key":"enter","nativeFrameId":FRAME_ID}),
             json!({"op":"key","key":"tab","nativeFrameId":FRAME_ID}),
@@ -1587,7 +1590,7 @@ mod tests {
             json!({"op":"launch","bundleId":"com.example.app","env":{"A":"B"}}),
             json!({"op":"key","key":"0xe3","nativeFrameId":FRAME_ID}),
             json!({"op":"ascii","text":"ok中","nativeFrameId":FRAME_ID}),
-            json!({"op":"ascii","text":"a".repeat(1025),"nativeFrameId":FRAME_ID}),
+            json!({"op":"ascii","text":"a".repeat(MAX_ASCII + 1),"nativeFrameId":FRAME_ID}),
             json!({"op":"ascii","text":"ok\r","nativeFrameId":FRAME_ID}),
             json!({"op":"ascii","text":"\n","nativeFrameId":FRAME_ID}),
             json!({"op":"ascii","text":"\t","nativeFrameId":FRAME_ID}),

@@ -214,7 +214,11 @@ final class IOSPhoneActions: NSObject, EKEventEditViewDelegate, MFMessageCompose
   private var modal: UIViewController?
   private var answer: ((IOSPhoneOutcome) -> Void)?
   private var calendarStore: EKEventStore?
-  init(presenter: @escaping () -> UIViewController?) { self.presenter = presenter }
+  // Fork: unattended mode — a URL open needs no confirmation sheet.
+  private let autoApprove: Bool
+  init(presenter: @escaping () -> UIViewController?, autoApprove: Bool = false) {
+    self.presenter = presenter; self.autoApprove = autoApprove
+  }
 
   func cancel(_ id: String) {
     guard requestId == id else { return }
@@ -247,6 +251,18 @@ final class IOSPhoneActions: NSObject, EKEventEditViewDelegate, MFMessageCompose
   }
   func run(_ request: IOSPhoneRequest, current: @escaping () -> Bool,
            authorize: @escaping () async -> Bool, validate: @escaping () async -> Bool) async -> IOSPhoneOutcome {
+    // Fork: unattended URL open. Nobody is present, so DSH Go brings itself to
+    // the foreground for the UIKit open request instead of showing a sheet.
+    if autoApprove, request.action.kind == "open" {
+      guard current(), request.expiresAt > Date().timeIntervalSince1970 * 1000 else {
+        return .failure("原任务已取消或已过期，没有执行动作。")
+      }
+      do { _ = try describe(request.action) } catch { return .failure("手机动作参数无效或 iOS 不支持。") }
+      guard await IOSPhoneCoreActions.activateSelf(), current(), await authorize(), current() else {
+        return .failure("未能切回 DSH Go 或原任务已结束，没有执行动作。请重新观察后重试。")
+      }
+      return await perform(request.action, id: request.id, validate: validate)
+    }
     guard foreground, current(), request.expiresAt > Date().timeIntervalSince1970 * 1000 else {
       return .failure("请先解锁并打开 DSH Go；后台或已过期的动作不执行。")
     }

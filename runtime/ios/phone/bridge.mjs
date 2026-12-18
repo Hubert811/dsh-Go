@@ -17,6 +17,10 @@ const BODY_BYTES = 32768;
 const RESULT_BODY_BYTES = 2 * 1024 * 1024;
 // Someone signing in to a site takes longer than someone answering a prompt.
 const HANDOFF_MS = 600000;
+// Opening an app or taking a screen may prepare the developer connection on the
+// device; give those runner calls the device-side budget instead of the prompt one.
+const SLOW_RUNNER_MS = 300000;
+const SLOW_RUNNER_METHODS = new Set(['open', 'screen']);
 
 // Swift owns the bootstrap secret and every actual confirmation/action. This server has
 // no approval endpoint; /begin only confirms that the already-confirmed call is still live.
@@ -57,9 +61,12 @@ export async function createPhoneBridge({ token, runId, timeoutMs = 120000, brow
       if (body?.runId !== runId || closed) { reply(res, 410, { error: 'retired' }); return; }
       if (req.url === '/claim') {
         const occupied = [...pending.values()].some(row => row.state !== 'pending');
-        // With the app away, only what can run with nobody on screen.
+        // With the app away, only what can run with nobody on screen: fork also
+        // lets a URL open through without a person (DSH Go returns to the
+        // foreground by itself); the other system actions still wait for it.
         const row = occupied ? undefined : [...pending.values()].find(row =>
-          row.state === 'pending' && (body.background !== true || isBrowser(row.request)));
+          row.state === 'pending' && (body.background !== true || isBrowser(row.request)
+            || row.request.action.kind === 'open'));
         if (row) row.state = 'claimed';
         reply(res, 200, { request: row?.request ?? null }); return;
       }
@@ -108,7 +115,9 @@ export async function createPhoneBridge({ token, runId, timeoutMs = 120000, brow
       if (!signal || signal.aborted || !callId || !agent?.session?.id) return Promise.resolve(failure('ERR_IOS_PHONE_OWNER', '没有仍有效的会话工具调用。'));
       if (pending.size >= 8) return Promise.resolve(failure('ERR_IOS_PHONE_BUSY', '手机动作等待队列已满，请等用户处理。'));
       const id = randomUUID();
-      const limit = /-handoff$/.test(action.kind) ? Math.max(timeoutMs, HANDOFF_MS) : timeoutMs;
+      const slow = action.kind === 'runner-call' && SLOW_RUNNER_METHODS.has(action.method);
+      const limit = /-handoff$/.test(action.kind) ? Math.max(timeoutMs, HANDOFF_MS)
+        : slow ? Math.max(timeoutMs, SLOW_RUNNER_MS) : timeoutMs;
       const request = Object.freeze({ v: 1, runId, id, owner: { sessionId: agent.session.id, callId },
         action: JSON.parse(JSON.stringify(action)), expiresAt: Date.now() + limit });
       return new Promise(resolve => {
@@ -116,7 +125,7 @@ export async function createPhoneBridge({ token, runId, timeoutMs = 120000, brow
         const timer = setTimeout(() => {
           const row = pending.get(id);
           finish(id, failure('ERR_IOS_PHONE_TIMEOUT', row?.state === 'executing'
-            ? '系统动作结果未知；请用户核对，不能自动重试。' : '等待用户超时，没有获准执行动作。'));
+            ? '系统动作结果未知；请核对屏幕，不能自动重试。' : '手机操作等待超时，没有获准执行动作。'));
         }, limit);
         pending.set(id, { request, resolve, signal, abort, timer, state: 'pending' });
         signal.addEventListener('abort', abort, { once: true });

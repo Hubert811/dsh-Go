@@ -41,7 +41,8 @@ final class IOSPhoneTaskConsent {
   private let actions: IOSPhoneActions
   private let now: () -> TimeInterval?
   private let foregroundCheck: () -> Bool
-  private let autoApprove: Bool
+  // Fork: unattended mode — every live request is granted silently.
+  let autoApprove: Bool
   private var grantOwner: Owner?
   private var grantedAt: TimeInterval?
   private var grantedUntil: TimeInterval?

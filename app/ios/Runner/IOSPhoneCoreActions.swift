@@ -46,6 +46,19 @@ final class IOSPhoneCoreActions {
     return true
   }
 
+  /// Fork: unattended foreground round trip. Brings DSH Go itself to the front
+  /// the same way a target app is activated, and waits a bounded time for the
+  /// active state. Used for pasteboard staging and URL opens with nobody there.
+  static func activateSelf(deadline: TimeInterval = 4) async -> Bool {
+    if UIApplication.shared.applicationState == .active { return true }
+    guard let bundle = Bundle.main.bundleIdentifier, requestForeground(bundle) else { return false }
+    let end = Date().addingTimeInterval(deadline)
+    while UIApplication.shared.applicationState != .active, Date() < end {
+      try? await Task.sleep(nanoseconds: 50_000_000)
+    }
+    return UIApplication.shared.applicationState == .active
+  }
+
   func invalidate() { epoch &+= 1; binding = nil; latestToken = nil; lastOpenedApplication = nil; screen.invalidate() }
 
   func targetLabel(_ plan: IOSPhoneOperation, ownerID: String, sessionID: String) -> String? {
@@ -86,11 +99,18 @@ final class IOSPhoneCoreActions {
       }
       let token = plan.screen ?? latestToken
       var point: CGPoint?
+      // Fork: the tapped element's box scopes the sensitive-input check to
+      // that field instead of the whole screen.
+      var inputBounds: CGRect?
       if plan.requiresObservation {
         guard let token, token == latestToken else { throw IOSPhoneScreenError.stale }
         switch plan.method {
         case .tap, .type:
-          point = try screen.elementPoint(screen: token, id: plan.parameters["id"] as! Int, binding: binding)
+          let targetID = plan.parameters["id"] as! Int
+          point = try screen.elementPoint(screen: token, id: targetID, binding: binding)
+          if plan.method == .type {
+            inputBounds = screen.elementBounds(screen: token, id: targetID, binding: binding)
+          }
         case .tapXY:
           point = try screen.imagePoint(screen: token,
             x: Double(plan.parameters["x"] as! Int), y: Double(plan.parameters["y"] as! Int), binding: binding)
@@ -185,7 +205,7 @@ final class IOSPhoneCoreActions {
         }
         _ = try await send(values, execution, current: live)
       case .type:
-        return try await type(plan, point: point!, frame: checked, request: request,
+        return try await type(plan, point: point!, bounds: inputBounds, frame: checked, request: request,
           consent: consent, execution: execution, current: live)
       case .collect:
         return try await collect(plan, first: fresh, anchor: point, execution: execution, current: live)
@@ -204,14 +224,22 @@ final class IOSPhoneCoreActions {
       } else if let failure = error as? IOSPhoneScreenError { message = failure.code }
       else if let failure = error as? IOSPhoneClipboardError { message = failure.rawValue }
       else { message = (error as? IOSPhoneOperationError)?.message ?? "手机动作未完成。" }
+      let unattended = consent.autoApprove
       return .failure(message + (execution.mayHaveActed
         ? "\n本次已有准备或动作可能产生效果，结果不明；请核对屏幕，不要自动重试或切换后端。"
-        : "\n没有派发这个输入；请重新观察并由用户确认，不要自动重试。")
-        + (IOSPhoneClipboard.shared.hasPendingRestore ? "\n请回到 DSH Go 恢复保存的原剪贴板；内容没有发送给模型。" : ""))
+        : (unattended
+          ? "\n没有派发这个输入；请重新观察后重试。"
+          : "\n没有派发这个输入；请重新观察并由用户确认，不要自动重试。"))
+        + (IOSPhoneClipboard.shared.hasPendingRestore
+          ? (unattended
+            ? "\n临时剪贴板会在下一次调用前自动切回 DSH Go 恢复；内容没有发送给模型。"
+            : "\n请回到 DSH Go 恢复保存的原剪贴板；内容没有发送给模型。")
+          : ""))
     }
   }
 
-  private func type(_ plan: IOSPhoneOperation, point: CGPoint, frame: IOSPhoneScreen.FreshFrame,
+  private func type(_ plan: IOSPhoneOperation, point: CGPoint, bounds: CGRect?,
+                    frame: IOSPhoneScreen.FreshFrame,
                     request: IOSPhoneRequest, consent: IOSPhoneTaskConsent,
                     execution: Execution, current: @escaping () -> Bool) async throws -> IOSPhoneOutcome {
     let clipboard = IOSPhoneClipboard.shared
@@ -222,29 +250,46 @@ final class IOSPhoneCoreActions {
       if let lease = execution.clipboardLease { clipboard.requestRestore(lease) }
     }
     if plan.usesClipboard {
+      // Fork: unattended mode stages the pasteboard itself over an automated
+      // foreground round trip instead of waiting for a person or a sheet.
+      let unattended = consent.autoApprove
+      let target = lastOpenedApplication
+      if unattended, target == nil {
+        throw IOSPhoneOperationError(message: "非 ASCII 输入需要知道目标应用才能自动切回；请先 open 目标应用，再 screen 后重试。这次没有点击或输入。")
+      }
       let prepared = try await clipboard.prepare(text: plan.text!, preflight: {
-        let focus = try await self.focusInput(point: point, frame: frame, execution: execution, current: current)
+        let focus = try await self.focusInput(point: point, frame: frame, bounds: bounds, execution: execution,
+          unattended: unattended, current: current)
         // Keep a local focus-frame observation across the foreground staging
         // trip. It is not returned to the model as a new action authority.
         let observed = try await self.screen.observe(reply: focus.reply, binding: execution.binding,
           image: false, detail: false, current: current)
         return observed.screen
       }, confirm: {
-        await consent.prepareClipboard(request, current: current)
+        if unattended { return await Self.activateSelf() && current() }
+        return await consent.prepareClipboard(request, current: current)
       }, current: current)
       execution.clipboardLease = prepared.id
       execution.mayHaveActed = true
+      if unattended, let target, !Self.requestForeground(target) {
+        throw IOSPhoneOperationError(message: "无法自动切回目标应用；没有派发粘贴，请重新观察后重试。")
+      }
       guard await consent.waitForTarget(request, current: current) else {
-        throw IOSPhoneOperationError(message: "临时剪贴板已准备，但用户未返回目标；没有派发粘贴，请回到 DSH Go 恢复原剪贴板。")
+        throw IOSPhoneOperationError(message: unattended
+          ? "临时剪贴板已准备，但没有回到目标界面；没有派发粘贴，请重新观察后重试。"
+          : "临时剪贴板已准备，但用户未返回目标；没有派发粘贴，请回到 DSH Go 恢复原剪贴板。")
       }
       try requireBackground(current)
       let returned = try await capture(execution, current: current)
       let checked = try await screen.revalidate(screen: prepared.focus, binding: execution.binding,
-        fresh: returned, requiresTextInput: true, target: point, current: current)
-      let evidence = try await screen.inspectInput(reply: returned, binding: execution.binding, current: current)
+        fresh: returned, requiresTextInput: true, target: point, inputBounds: bounds, current: current)
+      let evidence = try await screen.inspectInput(reply: returned, binding: execution.binding,
+        inputBounds: bounds, current: current)
       guard !evidence.sensitive else { throw IOSPhoneScreenError.sensitive }
       guard evidence.keyboardHint else {
-        throw IOSPhoneOperationError(message: "返回后没有核实到原键盘线索；没有派发粘贴，请用 handoff。")
+        throw IOSPhoneOperationError(message: unattended
+          ? "返回后没有核实到原键盘线索；没有派发粘贴，请重新观察后重试。"
+          : "返回后没有核实到原键盘线索；没有派发粘贴，请用 handoff。")
       }
       try requireBackground(current)
       try clipboard.validateForPaste(prepared.id, current: current)
@@ -255,38 +300,52 @@ final class IOSPhoneCoreActions {
       // approved text plus an unrelated secret would also satisfy contains().
       // Never capture, OCR, cache or return the post-paste screen in this call,
       // and do not send Enter on the basis of that untrusted substring.
-      return Self.clipboardPasteOutcome(submitRequested: plan.submits) {
+      return Self.clipboardPasteOutcome(submitRequested: plan.submits, unattended: unattended) {
         self.screen.invalidate(); self.latestToken = nil
       }
     }
-    let focus = try await focusInput(point: point, frame: frame, execution: execution, current: current)
+    let focus = try await focusInput(point: point, frame: frame, bounds: bounds, execution: execution,
+      unattended: consent.autoApprove, current: current)
     let evidence = focus.evidence
     try requireBackground(current)
     _ = try await send(["op": "ascii", "replace": true, "text": plan.text!, "nativeFrameId": focus.nativeFrameID], execution, current: current)
+    let text = plan.text!
+    guard plan.submits else {
+      // Fork: without submit the OCR readback loop bought nothing — the
+      // single observed screen below is what the model checks anyway.
+      let after = try await capture(execution, current: current)
+      let output = try await observe(after, execution, image: false, detail: false, current: current)
+      return .success("输入已派发；请以新屏幕核对输入结果，不要重复输入。\n" + output.text)
+    }
     var after = try await capture(execution, current: current)
-    var readback = try await screen.inspectInput(reply: after, binding: execution.binding, current: current)
+    var readback = try await screen.inspectInput(reply: after, binding: execution.binding,
+      inputBounds: bounds, current: current)
     guard !readback.sensitive else { throw IOSPhoneScreenError.sensitive }
     // OCR readback is an explicitly labelled heuristic, never a HID ACK. Text
     // already visible before typing cannot establish that this input appeared.
-    let text = plan.text!
-    let deadline = Date().addingTimeInterval(3)
+    let deadline = Date().addingTimeInterval(4)
     while !readback.recognizedText.contains(text), Date() < deadline {
       try requireBackground(current)
       try await Task.sleep(nanoseconds: 150_000_000)
       after = try await capture(execution, current: current)
-      readback = try await screen.inspectInput(reply: after, binding: execution.binding, current: current)
+      readback = try await screen.inspectInput(reply: after, binding: execution.binding,
+        inputBounds: bounds, current: current)
       guard !readback.sensitive else { throw IOSPhoneScreenError.sensitive }
     }
     let observedNewText = !evidence.recognizedText.contains(text) && readback.recognizedText.contains(text)
-    var prefix = "输入已派发；OCR " + (observedNewText ? "看到了此前没有的完整输入文字，但这不是应用消费确认。" : "不能确认完整输入结果，请核对，不要自动重试。")
-    if plan.submits {
-      guard observedNewText, let next = after.metadata.nativeFrameId else {
-        throw IOSPhoneOperationError(message: "输入可能已发生，但完整文字无法通过读屏核对；没有按回车／发送，请用 handoff。")
-      }
-      _ = try await send(["op": "key", "key": "enter", "nativeFrameId": next], execution, current: current)
-      prefix += "\n回车已派发；不保证应用已经发送或提交。"
-      after = try await capture(execution, current: current)
+    var prefix = "输入已派发；OCR " + (observedNewText
+      ? "看到了此前没有的完整输入文字，但这不是应用消费确认。"
+      : (consent.autoApprove
+        ? "不能确认完整输入结果；请先 screen 核对输入框文字，不要重复输入。"
+        : "不能确认完整输入结果，请核对，不要自动重试。"))
+    guard observedNewText, let next = after.metadata.nativeFrameId else {
+      throw IOSPhoneOperationError(message: consent.autoApprove
+        ? "输入可能已发生，但完整文字无法通过读屏核对；没有按回车／发送。请先 screen 核对输入框文字，确认无误后再点发送按钮，不要重复输入。"
+        : "输入可能已发生，但完整文字无法通过读屏核对；没有按回车／发送，请用 handoff。")
     }
+    _ = try await send(["op": "key", "key": "enter", "nativeFrameId": next], execution, current: current)
+    prefix += "\n回车已派发；不保证应用已经发送或提交。"
+    after = try await capture(execution, current: current)
     let output = try await observe(after, execution, image: false, detail: false, current: current)
     return .success(prefix + "\n" + output.text)
   }
@@ -294,31 +353,41 @@ final class IOSPhoneCoreActions {
   /// A content-free result boundary: no clipboard, screen, OCR, approved text or
   /// native reply is accepted as an argument. The caller retires its observation
   /// before returning, so a later action needs a separately approved new screen.
-  static func clipboardPasteOutcome(submitRequested: Bool, discardObservation: () -> Void) -> IOSPhoneOutcome {
+  static func clipboardPasteOutcome(submitRequested: Bool, unattended: Bool = false,
+                                    discardObservation: () -> Void) -> IOSPhoneOutcome {
     discardObservation()
-    var message = "粘贴请求已派发，但后台不能确认粘贴来源；可能粘贴了其他内容，请用户核对。\n本次不回传粘贴后的读屏文字或图片，也不保留它们作为操作依据。请回到 DSH Go 恢复原剪贴板；不要自动重试。"
+    var message = unattended
+      ? "粘贴请求已派发，但后台不能确认粘贴来源；可能粘贴了其他内容。\n本次不回传粘贴后的读屏文字或图片，也不保留它们作为操作依据。原剪贴板会在下一次调用前自动切回 DSH Go 恢复；请重新 screen 核对结果，不要自动重试。"
+      : "粘贴请求已派发，但后台不能确认粘贴来源；可能粘贴了其他内容，请用户核对。\n本次不回传粘贴后的读屏文字或图片，也不保留它们作为操作依据。请回到 DSH Go 恢复原剪贴板；不要自动重试。"
     if submitRequested {
-      message += "\n本次未派发回车／发送按键，请用 handoff 交给用户核对；目标应用也可能自行处理粘贴，不能保证内容尚未提交。"
+      message += unattended
+        ? "\n本次未派发回车／发送按键；目标应用也可能自行处理粘贴，不能保证内容尚未提交。请重新 screen 核对输入框文字，确认后再点发送按钮。"
+        : "\n本次未派发回车／发送按键，请用 handoff 交给用户核对；目标应用也可能自行处理粘贴，不能保证内容尚未提交。"
     }
     return IOSPhoneOutcome(text: message, isError: submitRequested, image: nil)
   }
 
-  private func focusInput(point: CGPoint, frame: IOSPhoneScreen.FreshFrame, execution: Execution,
+  private func focusInput(point: CGPoint, frame: IOSPhoneScreen.FreshFrame, bounds: CGRect?,
+                          execution: Execution, unattended: Bool,
                           current: @escaping () -> Bool) async throws -> InputFocus {
     _ = try await send(["op": "tap", "x": Double(point.x), "y": Double(point.y),
       "nativeFrameId": frame.nativeFrameID], execution, current: current)
     var focused = try await capture(execution, current: current)
-    var evidence = try await screen.inspectInput(reply: focused, binding: execution.binding, current: current)
+    var evidence = try await screen.inspectInput(reply: focused, binding: execution.binding,
+      inputBounds: bounds, current: current)
     let settle = Date().addingTimeInterval(3)
     while !evidence.keyboardHint, !evidence.sensitive, Date() < settle {
       try requireBackground(current)
       try await Task.sleep(nanoseconds: 150_000_000)
       focused = try await capture(execution, current: current)
-      evidence = try await screen.inspectInput(reply: focused, binding: execution.binding, current: current)
+      evidence = try await screen.inspectInput(reply: focused, binding: execution.binding,
+        inputBounds: bounds, current: current)
     }
     guard !evidence.sensitive else { throw IOSPhoneScreenError.sensitive }
     guard evidence.keyboardHint else {
-      throw IOSPhoneOperationError(message: "点击后未识别到键盘线索，不能确认可输入；请用 handoff。")
+      throw IOSPhoneOperationError(message: unattended
+        ? "点击后未识别到键盘线索，不能确认可输入；请重新观察后重试。"
+        : "点击后未识别到键盘线索，不能确认可输入；请用 handoff。")
     }
     guard let frameID = focused.metadata.nativeFrameId,
       focused.metadata.interfaceOrientation == frame.orientation else { throw IOSPhoneScreenError.orientation }

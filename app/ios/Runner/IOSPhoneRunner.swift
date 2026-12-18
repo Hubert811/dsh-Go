@@ -125,6 +125,49 @@ final class IOSPhoneRunner {
     IOSPhoneCoreDevice.shared.stop(ownerID: selfOwnerID)
   }
 
+  /// Fork: one short sentence describing what this request is doing, for the
+  /// progress card. Typed text is limited to its first 12 characters.
+  func progressDescription(for request: IOSPhoneRequest) -> String? {
+    guard let plan = try? IOSPhoneOperation(request) else { return nil }
+    switch plan.method {
+    case .apps:
+      if let query = plan.parameters["query"] as? String, !query.isEmpty {
+        return "查找应用「\(Self.excerpt(query, 12))」"
+      }
+      return "查找应用"
+    case .open:
+      return "打开「\(Self.excerpt(plan.parameters["app"] as? String ?? "", 20))」"
+    case .screen:
+      return plan.wantsImage ? "查看屏幕截图" : "查看屏幕"
+    case .tap:
+      let prefix = plan.parameters["long"] as? Bool == true ? "长按" : "点击"
+      if let label = coreActions.targetLabel(plan, ownerID: selfOwnerID,
+        sessionID: request.owner.sessionId), !label.isEmpty {
+        return "\(prefix)「\(Self.excerpt(label, 12))」"
+      }
+      return "\(prefix)屏幕元素"
+    case .tapXY:
+      return "点按屏幕坐标"
+    case .type:
+      let summary = "「\(Self.excerpt(plan.text ?? "", 12))」"
+      return (plan.submits ? "输入并提交" : "输入") + summary
+    case .scroll:
+      let direction = plan.parameters["direction"] as? String ?? "down"
+      return ["up": "向上滚动", "down": "向下滚动", "left": "向左滚动", "right": "向右滚动"][direction]
+        ?? "滚动"
+    case .collect:
+      return "收集列表"
+    case .key:
+      let key = plan.parameters["key"] as? String ?? ""
+      return ["home": "回到主屏", "back": "返回", "notifications": "打开通知中心"][key] ?? "按键"
+    }
+  }
+
+  private static func excerpt(_ text: String, _ limit: Int) -> String {
+    let flat = text.replacingOccurrences(of: "\n", with: " ").trimmingCharacters(in: .whitespaces)
+    return flat.count <= limit ? flat : String(flat.prefix(limit)) + "…"
+  }
+
   func run(_ request: IOSPhoneRequest, authorize: @escaping () async -> Bool,
            progress: @escaping (IOSPhoneControl.Phase) -> Void = { _ in },
            current: @escaping () -> Bool) async -> IOSPhoneOutcome {
@@ -194,10 +237,18 @@ final class IOSPhoneRunner {
       + "\n\n路线由你的设置和可用性决定；XCTest 只在已启用时使用。已经派发或结果不明时不切换重试。"
       + returnDescription
     if IOSPhoneClipboard.shared.hasPendingRestore {
-      guard await consent.prepareForeground(request, current: live), live(),
-        await IOSPhoneClipboard.shared.resolvePending(request, actions: actions, current: live), live() else {
-        retireConnection(ownerID: ownerID, invocationID: invocationID)
-        return .failure("请先回到 DSH Go 处理上次剪贴板恢复；没有执行新动作。")
+      if consent.autoApprove {
+        // Fork: unattended restore over an automated foreground round trip.
+        guard await restoreClipboardUnattended(plan: plan, live: live), live() else {
+          retireConnection(ownerID: ownerID, invocationID: invocationID)
+          return .failure("上次临时剪贴板尚未恢复或无法回到目标应用，没有执行新动作；请重新发起，必要时先 open 目标应用。")
+        }
+      } else {
+        guard await consent.prepareForeground(request, current: live), live(),
+          await IOSPhoneClipboard.shared.resolvePending(request, actions: actions, current: live), live() else {
+          retireConnection(ownerID: ownerID, invocationID: invocationID)
+          return .failure("请先回到 DSH Go 处理上次剪贴板恢复；没有执行新动作。")
+        }
       }
     }
     let preview = coreActions.approvalPreview(plan, ownerID: ownerID, sessionID: request.owner.sessionId)
@@ -340,6 +391,18 @@ final class IOSPhoneRunner {
       }
     }
     return outcome
+  }
+
+  /// Fork: unattended clipboard restore. Brings DSH Go to the foreground,
+  /// restores the saved clipboard (or drops the in-memory copy when the
+  /// clipboard changed underneath), then returns to the target app. A plain
+  /// `open` needs no return because it activates its own target afterwards.
+  private func restoreClipboardUnattended(plan: IOSPhoneOperation, live: @escaping () -> Bool) async -> Bool {
+    if plan.method != .open, targetApplication == nil { return false }
+    guard await IOSPhoneCoreActions.activateSelf(), live() else { return false }
+    guard await IOSPhoneClipboard.shared.autoRestore(current: live), live() else { return false }
+    guard plan.method != .open, let target = targetApplication else { return true }
+    return IOSPhoneCoreActions.requestForeground(target)
   }
 
   /// The short route-selection wait never creates a fault. A native or local
